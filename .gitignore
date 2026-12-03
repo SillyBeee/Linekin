@@ -1,0 +1,7 @@
+.toolchain/
+.pnpm-store/
+node_modules/
+dist/
+target/
+/apps/desktop/src-tauri/gen/schemas/
+.DS_Store
