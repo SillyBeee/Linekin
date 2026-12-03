@@ -19,7 +19,7 @@ Linekin 是一款面向 macOS、Windows 和 Linux 的桌面工具，目标是通
 
 ## 当前进度
 
-项目处于原型阶段。桌面界面已能显示本机和对端的占位状态，macOS 已完成本地构建与启动检查。GitHub Actions 已配置 macOS、Windows 和 Ubuntu 的构建检查。
+项目处于原型阶段。桌面界面已接入本机主机名、系统平台、架构和应用版本，对端发现与配对待接入，macOS 已完成本地构建与启动检查。GitHub Actions 已配置 macOS、Windows 和 Ubuntu 的构建检查。
 
 - [x] 建立桌面工程与 Rust 工作区
 - [ ] 验证真机直连并接入设备配对

@@ -5,6 +5,8 @@
 
 body { margin: 0; }
 main { max-width: 720px; margin: 10vh auto; padding: 24px; }
-.devices { display: grid; grid-template-columns: 1fr auto 1fr; gap: 16px; align-items: center; }
+.devices { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 16px; align-items: center; }
 section { border: 1px solid GrayText; border-radius: 12px; padding: 16px; }
 h2 { font-size: 1.1rem; }
+dt { color: GrayText; font-size: 0.875rem; }
+dd { margin: 0 0 0.65rem; overflow-wrap: anywhere; }
