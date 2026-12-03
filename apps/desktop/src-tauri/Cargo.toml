@@ -10,3 +10,4 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 link-core = { path = "../../../crates/link-core" }
+platform-net = { path = "../../../crates/platform-net" }

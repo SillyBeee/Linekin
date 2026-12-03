@@ -1,4 +1,7 @@
-//! Local state for peer pairing and connection modes.
+//! Authenticated peer pairing and local connection modes.
+
+pub mod pairing;
+mod pairing_tls;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub enum Connection {
