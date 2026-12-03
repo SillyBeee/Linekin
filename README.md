@@ -54,7 +54,7 @@ cargo test --workspace --locked
 
 ## 反馈与贡献
 
-欢迎在 [GitHub Issues](https://github.com/SillyBeee/Linekin/issues) 报告问题或分享硬件兼容性结果。涉及直连时，请附上两端的系统版本、机型、端口和线材规格，以及系统是否识别到了直连网卡。双向供网和配置恢复需要两端接线验证。
+欢迎在 [GitHub Issues](https://github.com/SillyBeee/Linekin/issues) 报告问题或分享硬件兼容性结果。涉及直连时，请附上两端的系统版本、机型、端口和线材规格，以及系统是否识别到了直连网卡。双向供网和配置恢复需要两端接线验证。运行只读诊断脚本对比接线前后的接口状态，步骤见[直连链路检查](docs/direct-link-check.md)。
 
 <details>
 <summary>Ubuntu 环境检查</summary>
