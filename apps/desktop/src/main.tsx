@@ -81,7 +81,7 @@ function PairingForm({ addresses, interfaceName, peer, setPeer }: { addresses: s
 }
 function selectUsbLink(links: (UsbLink | null)[]): UsbLink | null { if (links.length === 1) return links[0]; const usable = links.filter((link) => link?.active && linkLocalV6(link.addresses)); return usable.length === 1 ? usable[0] : null; }
 function App() {
-  const [manualInterface, setManualInterface] = useState(""); const [interfaceInput, setInterfaceInput] = useState(""); const [interfaces, setInterfaces] = useState<string[]>([]); const [refreshKey, setRefreshKey] = useState(0); const [interfaceError, setInterfaceError] = useState(""); const [link, setLink] = useState<UsbLink | null>(); const [linkFailed, setLinkFailed] = useState(false); const [resetting, setResetting] = useState(false); const [resetMessage, setResetMessage] = useState(""); const [device, setDevice] = useState<DeviceStatus>(); const [failed, setFailed] = useState(false); const [peer, setPeer] = useState<Peer>(); const [page, setPage] = useState<"home" | "settings" | "device" | "peer">("home"); const [collapsed, setCollapsed] = useState(false);
+  const [manualInterface, setManualInterface] = useState(""); const [interfaceInput, setInterfaceInput] = useState(""); const [interfaces, setInterfaces] = useState<string[]>([]); const [refreshKey, setRefreshKey] = useState(0); const [interfaceError, setInterfaceError] = useState(""); const [link, setLink] = useState<UsbLink | null>(); const [linkFailed, setLinkFailed] = useState(false); const [resetting, setResetting] = useState(false); const [resetMessage, setResetMessage] = useState(""); const [device, setDevice] = useState<DeviceStatus>(); const [failed, setFailed] = useState(false); const [peer, setPeer] = useState<Peer>(); const [page, setPage] = useState<"home" | "settings" | "interfaces" | "diagnostics" | "device" | "peer">("home"); const [collapsed, setCollapsed] = useState(false);
   const interfaceName = manualInterface || link?.interface || "";
   useEffect(() => { let active = true; let timer: ReturnType<typeof setTimeout>; async function refresh() { try { if (manualInterface) { const status = await invoke<UsbLink | null>("usb_link", { interface: manualInterface }); if (active) setLink(status); } else { const names = await invoke<string[]>("usb_interfaces"); if (!active) return; setInterfaces(names); const links = await Promise.all(names.map((name) => invoke<UsbLink | null>("usb_link", { interface: name }))); if (active) setLink(selectUsbLink(links)); } if (active) { setLinkFailed(false); setInterfaceError(""); } } catch (reason) { if (active) { setLinkFailed(true); setInterfaceError(String(reason)); } } finally { if (active) timer = setTimeout(refresh, 2500); } } void refresh(); return () => { active = false; clearTimeout(timer); }; }, [manualInterface, refreshKey]);
   useEffect(() => { let active = true; invoke<DeviceStatus>("device_status").then((status) => { if (active) setDevice(status); }, () => { if (active) setFailed(true); }); return () => { active = false; }; }, []);
@@ -89,13 +89,36 @@ function App() {
   async function restoreNetwork() { setResetting(true); setResetMessage(""); try { await invoke("linux_network_mode", { interface: interfaceName, mode: "restore" }); setResetMessage("已请求恢复 Linekin 管理前的 USB 网络配置。"); } catch (reason) { setResetMessage(`恢复原配置失败：${String(reason)}`); } finally { setResetting(false); } }
   const addresses = !linkFailed && link?.active && link.interface === interfaceName ? link.addresses : [];
   const home = page === "home";
+  const inSettings = ["settings", "interfaces", "diagnostics"].includes(page);
+  const [diagnostics, setDiagnostics] = useState<SharingStatus>();
+  const [diagnosticError, setDiagnosticError] = useState("");
+  useEffect(() => {
+    if (page !== "diagnostics") return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    setDiagnostics(undefined);
+    setDiagnosticError("");
+    async function refresh() {
+      try {
+        const status = await invoke<SharingStatus>("sharing_status");
+        if (active) { setDiagnostics(status); setDiagnosticError(""); }
+      } catch (error) {
+        if (active) { setDiagnostics(undefined); setDiagnosticError(String(error)); }
+      } finally {
+        if (active) timer = setTimeout(refresh, 2500);
+      }
+    }
+    void refresh();
+    return () => { active = false; clearTimeout(timer); };
+  }, [page, interfaceName]);
   const workspace = useRef<HTMLElement>(null);
   useLayoutEffect(() => { workspace.current?.scrollTo(0, 0); }, [page]);
   return <><WindowChrome /><main className={`desk ${collapsed ? "collapsed" : ""}`}>
     <aside className="sidebar" aria-label="导航">
       <div className="brandline">
-        <button className="brand nav-button" title="返回主菜单" aria-label="返回主菜单" onClick={() => setPage("home")}>
-          <img className="brand-logo" src={brandLogo} alt="" /><span>Linekin</span>
+        <button className="brand nav-button" title="连接" aria-label="连接" aria-current={home ? "page" : undefined} onClick={() => setPage("home")}>
+          <img className="brand-logo" src={brandLogo} alt="" />
+          <span className="brand-copy"><strong>Linekin</strong><small>连接</small></span>
         </button>
         <button className="tool sidebar-toggle" aria-expanded={!collapsed} aria-label={collapsed ? "展开设备侧栏" : "收起设备侧栏"} onClick={() => setCollapsed(!collapsed)}>
           <svg className="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="M9 4v16"/><path className="toggle-arrow" d="m16 9-3 3 3 3" /></svg>
@@ -111,13 +134,34 @@ function App() {
         </button>
       </nav>
       <div className="context"><span className={`status ${link?.active ? "online" : "offline"}`}></span><span>{link?.active ? "USB 已连接" : "USB 未连接"}</span></div>
-      <button className="prefs" aria-label="设置" aria-current={page === "settings" ? "page" : undefined} title="设置" onClick={() => setPage("settings")}>{icon("settings")}<span>设置</span></button>
+      <button className="prefs" aria-label="设置" aria-current={inSettings ? "page" : undefined} title="设置" onClick={() => setPage("settings")}>{icon("settings")}<span>设置</span></button>
     </aside>
     <section className="workspace" ref={workspace}>
       {page === "peer" && <div className="nav-page"><SystemDetails peerData={peer?.details ?? null} /></div>}
       {page === "device" && <div className="nav-page"><SystemDetails /></div>}
       <div className="nav-page" hidden={page !== "settings"}>
         <header className="page-heading"><p>Linekin / 偏好设置</p><h1>设置</h1></header>
+        <div className="settings-menu">
+          <button onClick={() => setPage("interfaces")}><span><b>连接与接口</b><small>选择 USB 网卡与连接方式</small></span><span aria-hidden="true">›</span></button>
+          <button onClick={() => setPage("diagnostics")}><span><b>连接诊断</b><small>查看链路、设备地址与共享状态</small></span><span aria-hidden="true">›</span></button>
+        </div>
+      </div>
+      {page === "diagnostics" && <div className="nav-page">
+        <button className="act" onClick={() => setPage("settings")}>‹ 返回设置</button>
+        <header className="page-heading"><h1>连接诊断</h1></header>
+        <dl className="diagnostic-list">
+          <dt>USB 接口</dt><dd>{interfaceName || "未选择"}</dd>
+          <dt>链路状态</dt><dd>{linkFailed ? "读取失败" : link?.active === true ? "已激活" : link?.active === false ? "未激活" : "未确定"}</dd>
+          <dt>本机 IPv4</dt><dd>{localIPv4(addresses) || "暂无地址"}</dd>
+          <dt>对端 IPv4</dt><dd>{diagnostics?.connected ? diagnostics.peerProfile?.details.usbIpv4 || "暂无地址" : "—"}</dd>
+          <dt>安全连接</dt><dd>{diagnosticError ? "读取失败" : !diagnostics ? "读取中…" : diagnostics.connected ? "已建立" : "未建立"}</dd>
+          <dt>供网状态</dt><dd>{!diagnostics?.connected ? "—" : {direct: "仅 USB 直连", localShares: "本机供网", peerShares: "对端供网"}[diagnostics.mode]}</dd>
+        </dl>
+        {[interfaceError, diagnosticError, diagnostics?.lastError, diagnostics?.rollbackError].filter(Boolean).map((error, index) => <p key={index} className="notice" role="status">{error}</p>)}
+      </div>}
+      <div className="nav-page" hidden={page !== "interfaces"}>
+        <button className="act" onClick={() => setPage("settings")}>‹ 返回设置</button>
+        <header className="page-heading"><h1>连接与接口</h1></header>
         <section id="usb-settings" className="focus usb-settings" aria-label="USB 接口设置"><div className="head"><div><h2>USB 网络接口</h2><p className="context">自动发现或手动指定连接对端的接口。</p></div><span className={`status ${link?.active ? "online" : "offline"}`}>{linkFailed ? "读取失败" : link?.active ? "已连接" : "等待连接"}</span></div>
       {linkFailed ? <p className="notice" role="alert">无法读取 USB 接口：{interfaceError}</p> : link === null ? <p>{manualInterface ? "未找到选定的 USB 接口。" : interfaces.length > 1 ? "检测到多个 USB 接口，请选择用于连接对端的接口。" : "等待 USB 网卡，请检查直连线和驱动。"}</p> : link ? <p className="context">{link.interface} · {link.active === null ? "状态未知" : link.active ? "链路已激活" : "链路未激活"} {link.active && link.addresses.length ? `· ${link.addresses.join(" · ")}` : ""}</p> : <p>正在读取接口状态…</p>}
       <form className="usb-form" onSubmit={(event) => { event.preventDefault(); const name = interfaceInput.trim(); if (!resetting && name) chooseInterface(name); }}><label>网络接口 <input value={interfaceInput} onChange={(event) => setInterfaceInput(event.target.value)} disabled={resetting} placeholder="自动检测" /></label><button className="act" type="button" disabled={resetting} onClick={() => chooseInterface("")}>自动查找</button><button className="act" type="submit" disabled={resetting || !interfaceInput.trim()}>应用</button></form>
@@ -125,7 +169,7 @@ function App() {
     </section>
     </div>
     <div className="nav-page" hidden={!home}>
-      <header className="page-heading head"><div><p>Linekin / 主菜单</p><h1>{peer?.name ?? "设备连接"}</h1></div><button className="tool" aria-label="刷新连接状态" onClick={() => setRefreshKey(key => key + 1)}>{icon("refresh")}</button></header>
+      <header className="page-heading head"><div><p>Linekin / 主菜单</p><h1>连接</h1></div><button className="tool" aria-label="刷新连接状态" onClick={() => setRefreshKey(key => key + 1)}>{icon("refresh")}</button></header>
       <section className="focus pairing-panel" aria-label="设备配对"><div className="head"><h2>设备与配对</h2><span className={`status ${peer ? "online" : "offline"}`}>{peer ? "可信设备" : "自动发现"}</span></div><PairingForm key={`${interfaceName}:${linkLocalV6(addresses) ?? "offline"}`} addresses={addresses} interfaceName={interfaceName} peer={peer} setPeer={setPeer} /></section>
     </div><footer className="foot"><span>Linekin · USB 设备连接</span><span>{device ? `版本 ${device.version}` : ""}</span></footer></section></main></>;
 }
