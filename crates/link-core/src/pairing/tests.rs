@@ -67,6 +67,35 @@ fn both_pinned_peers_exchange_device_info() {
 }
 
 #[test]
+fn dialer_waits_for_delayed_listener() {
+    let (client, server) = identities();
+    let (client_pin, server_pin) = (client.pin(), server.pin());
+    let reservation = scoped_socket(LOOPBACK).unwrap();
+    let addr = reservation.local_addr().unwrap().as_socket().unwrap();
+    let dialer = thread::spawn(move || {
+        pair_connect(
+            LOOPBACK,
+            addr,
+            TIMEOUT,
+            &client,
+            server_pin,
+            &info("client"),
+        )
+    });
+    thread::sleep(Duration::from_millis(350));
+    drop(reservation);
+    let listener = PairingListener::bind(addr, LOOPBACK.ip()).unwrap();
+    assert_eq!(
+        listener
+            .accept(TIMEOUT, &server, client_pin, &info("server"))
+            .unwrap()
+            .pin,
+        client_pin
+    );
+    assert_eq!(dialer.join().unwrap().unwrap().pin, server_pin);
+}
+
+#[test]
 fn incorrect_pin_on_either_side_prevents_pairing() {
     for client_checks_wrong_pin in [true, false] {
         let (client, server) = identities();
@@ -218,4 +247,87 @@ fn invalid_scope_and_metadata_are_rejected() {
     ] {
         assert_eq!(err.unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
+}
+
+#[test]
+fn restores_only_matching_identity_material() {
+    let (identity, other) = identities();
+    let restored = PairingIdentity::from_der(
+        identity.certificate_der().into(),
+        identity.private_key_der().into(),
+    )
+    .unwrap();
+    assert_eq!(restored.pin(), identity.pin());
+    assert!(PairingIdentity::from_der(
+        identity.certificate_der().into(),
+        other.private_key_der().into(),
+    )
+    .is_err());
+}
+
+#[test]
+fn first_use_requires_matching_codes_and_both_approvals() {
+    for (client_approves, server_approves) in [(true, true), (false, true), (true, false)] {
+        let (client, server) = identities();
+        let (client_pin, server_pin) = (client.pin(), server.pin());
+        let listener = PairingListener::bind(LOOPBACK, LOOPBACK.ip()).unwrap();
+        let addr = listener.local_addr();
+        let (send_code, receive_code) = std::sync::mpsc::channel();
+        let server_thread = thread::spawn(move || {
+            listener.accept_first_use(TIMEOUT, &server, None, &info("receiver"), |code| {
+                send_code.send(code.to_owned()).unwrap();
+                Ok(server_approves)
+            })
+        });
+        let client_result = pair_connect_first_use(
+            LOOPBACK,
+            addr,
+            TIMEOUT,
+            &client,
+            server_pin,
+            &info("sender"),
+            |code| {
+                assert_eq!(code.len(), 6);
+                assert!(code.bytes().all(|byte| byte.is_ascii_digit()));
+                assert_eq!(code, receive_code.recv_timeout(TIMEOUT).unwrap());
+                Ok(client_approves)
+            },
+        );
+        let server_result = server_thread.join().unwrap();
+        if client_approves && server_approves {
+            let client_result = client_result.unwrap();
+            let server_result = server_result.unwrap();
+            assert_eq!(client_result.pin, server_pin);
+            assert_eq!(client_result.info, info("receiver"));
+            assert_eq!(server_result.pin, client_pin);
+            assert_eq!(server_result.info, info("sender"));
+        } else {
+            assert!(client_result.is_err());
+            assert!(server_result.is_err());
+        }
+    }
+}
+
+#[test]
+fn first_use_rejects_wrong_discovery_pin_before_confirmation() {
+    let (client, server) = identities();
+    let wrong = PairingIdentity::generate().unwrap().pin();
+    let listener = PairingListener::bind(LOOPBACK, LOOPBACK.ip()).unwrap();
+    let addr = listener.local_addr();
+    let server_thread = thread::spawn(move || {
+        listener.accept_first_use(TIMEOUT, &server, None, &info("receiver"), |_| {
+            panic!("unexpected confirmation")
+        })
+    });
+    let client_result = pair_connect_first_use(
+        LOOPBACK,
+        addr,
+        TIMEOUT,
+        &client,
+        wrong,
+        &info("sender"),
+        |_| panic!("unexpected confirmation"),
+    );
+    assert!(client_result.is_err());
+    assert!(server_thread.join().unwrap().is_err());
 }

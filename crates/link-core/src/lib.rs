@@ -1,7 +1,10 @@
 //! Authenticated peer pairing and local connection modes.
 
+pub mod discovery;
 pub mod pairing;
 mod pairing_tls;
+pub mod sharing;
+pub mod sharing_transport;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub enum Connection {

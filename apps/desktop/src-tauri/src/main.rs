@@ -88,6 +88,15 @@ fn validate_mac_usb_interface(interface: &str) -> Result<(), String> {
     if !valid_name {
         return Err("无效的 macOS 网络接口".into());
     }
+    if mac_usb_interfaces()?.iter().any(|name| name == interface) {
+        Ok(())
+    } else {
+        Err("请选择 macOS 的 USB 虚拟以太网接口".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_usb_interfaces() -> Result<Vec<String>, String> {
     let ports = Command::new("/usr/sbin/networksetup")
         .arg("-listallhardwareports")
         .output()
@@ -96,17 +105,22 @@ fn validate_mac_usb_interface(interface: &str) -> Result<(), String> {
         return Err("无法读取 macOS 硬件端口".into());
     }
     let text = String::from_utf8_lossy(&ports.stdout);
-    let label = format!("Hardware Port: Ethernet Adapter ({interface})");
-    let device = format!("Device: {interface}");
-    if text
-        .lines()
-        .zip(text.lines().skip(1))
-        .any(|(a, b)| a == label && b == device)
-    {
-        Ok(())
-    } else {
-        Err("请选择 macOS 的 USB 虚拟以太网接口".into())
-    }
+    Ok(text.lines().zip(text.lines().skip(1)).filter_map(|(label, device)| {
+        let name = device.strip_prefix("Device: ")?;
+        let suffix = name.strip_prefix("en")?;
+        (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+            && label == format!("Hardware Port: Ethernet Adapter ({name})")).then(|| name.to_owned())
+    }).collect())
+}
+
+#[tauri::command]
+async fn usb_interfaces() -> Result<Vec<String>, String> {
+    #[cfg(target_os = "macos")]
+    { tauri::async_runtime::spawn_blocking(mac_usb_interfaces).await.map_err(|e| e.to_string())? }
+    #[cfg(target_os = "linux")]
+    { linux_usb_interfaces().await }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    { Ok(Vec::new()) }
 }
 
 #[tauri::command]
@@ -179,13 +193,28 @@ async fn usb_link(interface: String) -> Result<Option<UsbLink>, String> {
 }
 
 #[tauri::command]
-async fn reset_usb_dhcp(interface: String) -> Result<(), String> {
+async fn reset_usb_dhcp(app: tauri::AppHandle, interface: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        static OPERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
         tauri::async_runtime::spawn_blocking(move || {
-            let _guard = OPERATION.try_lock().map_err(|_| "已有 DHCP 操作正在运行")?;
+            use tauri::Manager;
+            let state = app.state::<NetworkControl>();
+            let owners = state.owners()?;
+            if owners.sharing.as_ref().is_some_and(|s| s.interface == interface) { return Err("USB 接口正由协同共享管理".into()); }
             validate_mac_usb_interface(&interface)?;
+            let status = Command::new("/sbin/ifconfig")
+                .arg("-a")
+                .output()
+                .map_err(|error| error.to_string())?;
+            if !status.status.success() {
+                return Err("无法确认 USB 接口是否正在供网".into());
+            }
+            if String::from_utf8_lossy(&status.stdout).lines().any(|line| {
+                let mut fields = line.split_whitespace();
+                fields.next() == Some("member:") && fields.next() == Some(interface.as_str())
+            }) {
+                return Err("USB 接口正在桥接，请先关闭互联网共享".into());
+            }
             let result = Command::new("/usr/bin/osascript")
                 .args([
                     "-e",
@@ -204,13 +233,231 @@ async fn reset_usb_dhcp(interface: String) -> Result<(), String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = interface;
+        let _ = (app, interface);
         Err("此平台暂不支持重置 USB DHCP".into())
     }
 }
 
 #[derive(Default)]
-struct NetworkControl(std::sync::Mutex<Option<platform_net::NetworkSession>>);
+struct NetworkControl(std::sync::Mutex<NetworkOwners>, std::sync::atomic::AtomicU8);
+#[derive(Default)]
+struct NetworkOwners {
+    manual: Option<platform_net::NetworkSession>,
+    sharing: Option<ManagedSharing>,
+}
+struct ManagedSharing {
+    handle: sharing_session::SharingHandle,
+    interface: String,
+    local: std::net::SocketAddr,
+    remote: std::net::SocketAddr,
+    pin: link_core::pairing::CertificatePin,
+}
+impl NetworkControl {
+    fn owners(&self) -> Result<std::sync::MutexGuard<'_, NetworkOwners>, String> {
+        let guard = self.0.lock().map_err(|e| e.to_string())?;
+        if self.1.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            return Err("正在恢复网络并退出".into());
+        }
+        Ok(guard)
+    }
+}
+mod mac_supplier;
+mod sharing_session;
+
+fn supplier_capability() -> Result<(), String> {
+    static CHECK: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    #[cfg(target_os = "macos")]
+    {
+        return CHECK
+            .get_or_init(|| mac_supplier::supplier_availability().map(|_| ()))
+            .clone();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = CHECK;
+        Ok(())
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum SharingModeDto {
+    Direct,
+    LocalShares,
+    PeerShares,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SharingRequestDto {
+    id: String,
+    role: &'static str,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SharingStatusDto {
+    connected: bool,
+    mode: SharingModeDto,
+    request: Option<SharingRequestDto>,
+    awaiting_approval: bool,
+    last_error: Option<String>,
+    restoring: bool,
+    rollback_error: Option<String>,
+    supplier_available: bool,
+    supplier_unavailable_reason: Option<String>,
+}
+
+fn request_id_string(id: sharing_session::SessionRequestId) -> String {
+    let side = match id.wire.origin {
+        link_core::sharing::Side::Dialer => "d",
+        link_core::sharing::Side::Listener => "l",
+    };
+    format!("{}:{side}:{}", id.generation, id.wire.sequence)
+}
+
+#[tauri::command]
+async fn sharing_status(app: tauri::AppHandle) -> Result<SharingStatusDto, String> {
+    let capability = supplier_capability();
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        let supplier_available = capability.is_ok();
+        let supplier_unavailable_reason = capability.err();
+        let state = app.state::<NetworkControl>();
+        let owners = state.owners()?;
+        let slot = &owners.sharing;
+        let Some(managed) = slot.as_ref() else {
+            return Ok(SharingStatusDto {
+                connected: false,
+                mode: SharingModeDto::Direct,
+                request: None,
+                awaiting_approval: false,
+                last_error: None,
+                restoring: false,
+                rollback_error: None,
+                supplier_available,
+                supplier_unavailable_reason,
+            });
+        };
+        let status = managed.handle.status().map_err(|e| e.to_string())?;
+        let mode = match status.mode {
+            sharing_session::SessionMode::Direct => SharingModeDto::Direct,
+            sharing_session::SessionMode::LocalShares => SharingModeDto::LocalShares,
+            sharing_session::SessionMode::PeerShares => SharingModeDto::PeerShares,
+        };
+        let request = status.request.map(|(id, role)| SharingRequestDto {
+            id: request_id_string(id),
+            role: match role {
+                link_core::sharing::Role::Supplier => "supplier",
+                link_core::sharing::Role::Receiver => "receiver",
+            },
+        });
+        Ok(SharingStatusDto {
+            connected: status.connected,
+            mode,
+            request,
+            awaiting_approval: status.awaiting_approval,
+            last_error: status.last_error,
+            restoring: status.restoring,
+            rollback_error: status.rollback_error,
+            supplier_available,
+            supplier_unavailable_reason,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn sharing_request(app: tauri::AppHandle, role: String) -> Result<String, String> {
+    let role = match role.as_str() {
+        "supplier" => link_core::sharing::Role::Supplier,
+        "receiver" => link_core::sharing::Role::Receiver,
+        _ => return Err("未知的共享角色".into()),
+    };
+    if role == link_core::sharing::Role::Supplier {
+        if let Err(reason) = supplier_capability() {
+            return Err(format!("macOS supplier 不可用：{reason}"));
+        }
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        let state = app.state::<NetworkControl>();
+        let owners = state.owners()?;
+        let slot = &owners.sharing;
+        slot.as_ref()
+            .ok_or("请先配对 USB 对端")?
+            .handle
+            .request(role)
+            .map(|id| request_id_string(id))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn sharing_approve(
+    app: tauri::AppHandle,
+    id: String,
+    role: String,
+    approved: bool,
+) -> Result<(), String> {
+    let role = match role.as_str() {
+        "supplier" => link_core::sharing::Role::Supplier,
+        "receiver" => link_core::sharing::Role::Receiver,
+        _ => return Err("未知的共享角色".into()),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        let state = app.state::<NetworkControl>();
+        let owners = state.owners()?;
+        let slot = &owners.sharing;
+        let managed = slot.as_ref().ok_or("请先配对 USB 对端")?;
+        let status = managed.handle.status().map_err(|e| e.to_string())?;
+        let (request_id, _) = status
+            .request
+            .filter(|(_, pending_role)| *pending_role == role)
+            .ok_or("没有匹配的共享审批请求")?;
+        if request_id_string(request_id) != id || !status.awaiting_approval {
+            return Err("共享审批编号已过期".into());
+        }
+        if approved && role == link_core::sharing::Role::Supplier {
+            if let Err(reason) = supplier_capability() {
+                managed
+                    .handle
+                    .approve(request_id, role, false)
+                    .map_err(|e| e.to_string())?;
+                return Err(format!("supplier helper 不可用：{reason}"));
+            }
+        }
+        managed
+            .handle
+            .approve(request_id, role, approved)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn sharing_cancel(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        let state = app.state::<NetworkControl>();
+        let owners = state.owners()?;
+        let slot = &owners.sharing;
+        let managed = slot.as_ref().ok_or("请先配对 USB 对端")?;
+        let status = managed.handle.status().map_err(|e| e.to_string())?;
+        let (request_id, _) = status.request.ok_or("没有活动的共享请求")?;
+        if request_id_string(request_id) != id {
+            return Err("共享请求编号已过期".into());
+        }
+        managed.handle.cancel(request_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 
 #[tauri::command]
 async fn linux_network_mode(
@@ -222,7 +469,15 @@ async fn linux_network_mode(
     use tauri::Manager;
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<NetworkControl>();
-        let mut session = state.0.try_lock().map_err(|_| "已有网络操作正在运行")?;
+        let mut owners = state.owners()?;
+        if owners
+            .sharing
+            .as_ref()
+            .is_some_and(|s| s.interface == interface)
+        {
+            return Err("此 USB 接口由配对的协同共享会话管理".into());
+        }
+        let session = &mut owners.manual;
         if mode == "restore" {
             if let Some(current) = session.as_mut() {
                 if current.interface() != interface {
@@ -267,15 +522,62 @@ struct PairingControl(
     std::sync::Mutex<Option<std::sync::Arc<link_core::pairing::PairingIdentity>>>,
 );
 
-#[tauri::command]
-fn pairing_pin(state: tauri::State<'_, PairingControl>) -> Result<String, String> {
-    let mut slot = state.0.lock().map_err(|error| error.to_string())?;
-    if slot.is_none() {
-        *slot = Some(std::sync::Arc::new(
-            link_core::pairing::PairingIdentity::generate().map_err(|error| error.to_string())?,
-        ));
+mod auto_pair;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod headless;
+mod trust;
+
+fn pairing_directory(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    use tauri::Manager;
+    if let Some(path) = std::env::var_os("LINEKIN_DATA_DIR") {
+        return Ok(path.into());
     }
-    Ok(slot.as_ref().unwrap().pin().to_string())
+    app.path().app_local_data_dir().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn pairing_pin(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, PairingControl>,
+) -> Result<String, String> {
+    let mut slot = state.0.lock().map_err(|error| error.to_string())?;
+    if let Some(identity) = slot.as_ref() {
+        return Ok(identity.pin().to_string());
+    }
+    let directory = pairing_directory(&app)?;
+    let identity = production_identity(&directory)?;
+    let pin = identity.pin().to_string();
+    *slot = Some(std::sync::Arc::new(identity));
+    Ok(pin)
+}
+
+fn production_identity(
+    directory: &std::path::Path,
+) -> Result<link_core::pairing::PairingIdentity, String> {
+    use link_core::pairing::PairingIdentity;
+    let identity =
+        if let Some(bytes) = trust::read_identity(directory).map_err(|error| error.to_string())? {
+            let prefix: [u8; 4] = bytes
+                .get(..4)
+                .and_then(|prefix| prefix.try_into().ok())
+                .ok_or("本机配对身份文件损坏")?;
+            let payload = &bytes[4..];
+            let length = u32::from_be_bytes(prefix) as usize;
+            if length == 0 || length >= payload.len() {
+                return Err("本机配对身份文件损坏".into());
+            }
+            PairingIdentity::from_der(payload[..length].to_vec(), payload[length..].to_vec())
+                .map_err(|error| error.to_string())?
+        } else {
+            let identity = PairingIdentity::generate().map_err(|error| error.to_string())?;
+            let cert = identity.certificate_der();
+            let mut bytes = (cert.len() as u32).to_be_bytes().to_vec();
+            bytes.extend_from_slice(cert);
+            bytes.extend_from_slice(identity.private_key_der());
+            trust::write_identity(directory, &bytes).map_err(|error| error.to_string())?;
+            identity
+        };
+    Ok(identity)
 }
 
 #[derive(serde::Serialize)]
@@ -283,6 +585,33 @@ struct PeerDetails {
     name: String,
     platform: String,
     address: String,
+    pin: String,
+}
+
+fn pairing_audit(event: &'static str) {
+    if std::env::var_os("LINEKIN_SHARING_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "linekin-pairing pid={} {event}", std::process::id());
+    }
+}
+
+#[tauri::command]
+fn pairing_sas_displayed() { pairing_audit("sas_displayed"); }
+
+fn remember_first_use(approved: bool, remember: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if !approved { return Err("首次配对尚未明确批准".into()); }
+    remember()?;
+    pairing_audit("trust_written");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn unapproved_first_use_cannot_write_trust() {
+    assert!(remember_first_use(false, || panic!("unapproved trust write")).is_err());
+    let mut wrote = false;
+    remember_first_use(true, || { wrote = true; Ok(()) }).unwrap();
+    assert!(wrote);
 }
 
 #[tauri::command]
@@ -293,22 +622,51 @@ async fn pair_peer(
     remote: String,
     pin: String,
     listen: bool,
+    trusted_only: Option<bool>,
 ) -> Result<PeerDetails, String> {
-    use link_core::pairing::{pair_connect, DeviceInfo, PairingListener};
+    use link_core::pairing::{pair_connect_first_use, DeviceInfo, PairingListener};
     use std::{net::SocketAddr, time::Duration};
+    use tauri::Emitter;
     use tauri::Manager;
-    let link = usb_link(interface)
+    let link = usb_link(interface.clone())
         .await?
         .filter(|link| link.active == Some(true))
         .ok_or("USB 链路未激活")?;
     tauri::async_runtime::spawn_blocking(move || {
-        let local: SocketAddr = local.parse().map_err(|_| "本地地址格式错误")?;
-        let remote: SocketAddr = remote.parse().map_err(|_| "对端地址格式错误")?;
+        let parse_endpoint = |value: &str, port: u16| -> Result<SocketAddr, String> {
+            if let Ok(ip) = value.parse::<std::net::Ipv6Addr>() {
+                if !ip.is_unicast_link_local() {
+                    return Err("请使用 USB 链路本地 IPv6 地址".into());
+                }
+                return Ok(std::net::SocketAddrV6::new(
+                    ip,
+                    port,
+                    0,
+                    auto_pair::interface_index(&interface)?,
+                )
+                .into());
+            }
+            value.parse().map_err(|_| "网络地址格式错误".into())
+        };
+        let mut local: SocketAddr = parse_endpoint(&local, 42791)?;
+        let remote: SocketAddr = parse_endpoint(&remote, 42791)?;
         let allowed = |address: SocketAddr| match address.ip() {
             std::net::IpAddr::V4(ip) => ip.is_link_local(),
             std::net::IpAddr::V6(ip) => ip.is_unicast_link_local(),
         };
-        if !allowed(local) || !allowed(remote) || local.port() == 0 || remote.port() == 0 {
+        let index = auto_pair::interface_index(&interface)?;
+        for address in [local, remote] {
+            if let SocketAddr::V6(v6) = address {
+                if v6.scope_id() != index {
+                    return Err("地址不属于选中的 USB 接口".into());
+                }
+            }
+        }
+        if !allowed(local)
+            || !allowed(remote)
+            || remote.port() == 0
+            || (listen && local.port() == 0)
+        {
             return Err("请使用直连接口的链路本地 IP 和端口".into());
         }
         if !link.addresses.iter().any(|address| {
@@ -333,28 +691,115 @@ async fn pair_peer(
             platform: std::env::consts::OS.into(),
         };
         let timeout = Duration::from_secs(30);
-        let peer = if listen {
-            PairingListener::bind(local, remote.ip())
-                .and_then(|listener| listener.accept(timeout, &identity, pin, &info))
-        } else {
-            pair_connect(
-                {
-                    let mut source = local;
-                    source.set_port(0);
-                    source
-                },
-                remote,
-                timeout,
-                &identity,
-                pin,
-                &info,
-            )
+        let directory = pairing_directory(&app)?;
+        let known = trust::contains(&directory, pin).map_err(|error| error.to_string())?;
+        pairing_audit(if known { "trusted=true" } else { "trusted=false" });
+        if trusted_only == Some(true) && !known {
+            return Err("自动连接需要已记住的设备".into());
         }
-        .map_err(|error| error.to_string())?;
+        let first_use = !known;
+        let approval = auto_pair::PAIR_APPROVAL.get_or_init(|| std::sync::Mutex::new(None));
+        let confirm = if first_use {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let mut pending = approval.lock().map_err(|error| error.to_string())?;
+            if pending.is_some() {
+                return Err("已有配对等待确认".into());
+            }
+            *pending = Some(sender);
+            Some(receiver)
+        } else {
+            None
+        };
+        let confirm_app = app.clone();
+        let mut explicitly_approved = false;
+        let approved = &mut explicitly_approved;
+        let accept_code = move |code: &str| -> std::io::Result<bool> {
+            if let Some(receiver) = confirm {
+                confirm_app
+                    .emit("pairing-comparison-code", code)
+                    .map_err(std::io::Error::other)?;
+                pairing_audit("sas_emitted");
+                match receiver.recv_timeout(Duration::from_secs(30)) {
+                    Ok(decision) => { *approved = decision; pairing_audit(if decision {"approved"} else {"rejected"}); Ok(decision) }
+                    Err(e) => { pairing_audit(if matches!(e,std::sync::mpsc::RecvTimeoutError::Timeout) {"approval_timeout"} else {"approval_disconnected"}); Err(std::io::Error::other(e)) }
+                }
+            } else {
+                Ok(true)
+            }
+        };
+        let paired = if trusted_only == Some(true) { None } else { Some(if listen {
+            PairingListener::bind(local, remote.ip()).and_then(|listener| {
+                listener.accept_first_use(timeout, &identity, Some(pin), &info, accept_code)
+            })
+        } else {
+            local.set_port(0);
+            pair_connect_first_use(local, remote, timeout, &identity, pin, &info, accept_code)
+        }
+        .map_err(|error| error.to_string())) };
+        if first_use {
+            if let Ok(mut pending) = approval.lock() {
+                *pending = None;
+            }
+        }
+        let paired = paired.transpose()?;
+        let endpoint = if let Some(peer) = &paired {
+            pairing_audit("protocol_success");
+            if first_use { remember_first_use(explicitly_approved, || trust::remember(&directory, pin).map_err(|e| e.to_string()))?; }
+            peer.endpoint
+        } else {
+            remote
+        };
+        let mut sharing_local = local;
+        sharing_local.set_port(0);
+        let expected_peer = endpoint.ip();
+        let mut endpoint = endpoint;
+        endpoint.set_port(sharing_session::SHARING_PORT);
+        let connect_to = (identity.pin().to_string() < pin.to_string()).then_some(endpoint);
+        let network = app.state::<NetworkControl>();
+        let mut owners = network.owners()?;
+        if !owners.sharing.as_ref().is_some_and(|old| {
+            old.interface == interface
+                && old.local == sharing_local
+                && old.remote == endpoint
+                && old.pin == pin
+                && old.handle.status().is_ok()
+        }) {
+            if let Some(session) = owners.manual.as_mut() {
+                if session.interface() == interface {
+                    session
+                        .rollback()
+                        .map_err(|e| format!("恢复 USB 网络配置失败：{e}"))?;
+                    owners.manual = None;
+                }
+            }
+            if let Some(old) = &owners.sharing {
+                old.handle
+                    .stop_for_replacement()
+                    .map_err(|e| format!("旧共享会话未能恢复：{e}"))?;
+                owners.sharing = None;
+            }
+            let handle = sharing_session::SharingHandle::start(sharing_session::Config {
+                local: sharing_local,
+                expected_peer,
+                connect_to,
+                interface: interface.clone(),
+                identity,
+                trusted_pin: pin,
+            })
+            .map_err(|e| format!("启动协同供网通道失败：{e}"))?;
+            owners.sharing = Some(ManagedSharing {
+                handle,
+                interface,
+                local: sharing_local,
+                remote: endpoint,
+                pin,
+            });
+        }
         Ok(PeerDetails {
-            name: peer.info.name,
-            platform: peer.info.platform,
-            address: peer.endpoint.ip().to_string(),
+            name: paired.as_ref().map_or_else(|| "已记住的设备".into(), |peer| peer.info.name.clone()),
+            platform: paired.as_ref().map_or_else(String::new, |peer| peer.info.platform.clone()),
+            address: endpoint.to_string(),
+            pin: pin.to_string(),
         })
     })
     .await
@@ -377,6 +822,35 @@ fn open_mac_sharing() -> Result<(), String> {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--receiver-renew-broker")) {
+        let args: Vec<_> = std::env::args().collect();
+        if args.len() != 3 { std::process::exit(2); }
+        if let Err(error) = mac_supplier::run_authorization_broker(&args[2], "unused", true) {
+            eprintln!("receiver renewal broker: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--supplier-authorization-broker")) {
+        let args: Vec<_> = std::env::args().collect();
+        if args.len() != 4 { std::process::exit(2); }
+        if let Err(error) = mac_supplier::run_authorization_broker(&args[2], &args[3], false) {
+            eprintln!("supplier authorization broker: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--headless-sharing")) {
+        if let Err(error) = headless::run() {
+            eprintln!("ERROR {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     tauri::Builder::default()
         .manage(NetworkControl::default())
         .manage(PairingControl::default())
@@ -387,27 +861,57 @@ fn main() {
             linux_network_mode,
             pairing_pin,
             pair_peer,
+            sharing_status,
+            sharing_request,
+            sharing_approve,
+            sharing_cancel,
+            auto_pair::approve_pairing,
+            pairing_sas_displayed,
             open_mac_sharing,
-            linux_usb_interfaces
+            linux_usb_interfaces,
+            usb_interfaces,
+            auto_pair::discover_peers
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Linekin")
         .run(|app, event| {
             use tauri::Manager;
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                use std::sync::atomic::Ordering::SeqCst;
                 let state = app.state::<NetworkControl>();
-                if let Ok(mut session) = state.0.try_lock() {
-                    if let Some(current) = session.as_mut() {
-                        if let Err(error) = current.rollback() {
-                            eprintln!("USB network restore failed: {error}");
-                            api.prevent_exit();
-                            return;
+                if state.1.load(SeqCst) == 2 {
+                    return;
+                }
+                api.prevent_exit();
+                if state.1.compare_exchange(0, 1, SeqCst, SeqCst).is_err() {
+                    return;
+                }
+                let app = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let state = app.state::<NetworkControl>();
+                    let restored = (|| -> Result<(), String> {
+                        let mut owners = state.0.lock().map_err(|e| e.to_string())?;
+                        if let Some(sharing) = &owners.sharing {
+                            sharing.handle.stop().map_err(|e| e.to_string())?;
+                            owners.sharing = None;
                         }
-                        *session = None;
+                        if let Some(session) = owners.manual.as_mut() {
+                            session.rollback().map_err(|e| e.to_string())?;
+                            owners.manual = None;
+                        }
+                        Ok(())
+                    })();
+                    match restored {
+                        Ok(()) => {
+                            state.1.store(2, SeqCst);
+                            app.exit(code.unwrap_or(0));
+                        }
+                        Err(error) => {
+                            eprintln!("USB network restore failed: {error}");
+                            state.1.store(0, SeqCst);
+                        }
                     }
-                } else {
-                    api.prevent_exit();
-                };
+                });
             }
         });
 }

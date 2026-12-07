@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:macos-app": "../../scripts/build-macos-app.sh",
+    "install:macos-local-helper": "../../scripts/install-macos-local-helper.sh",
     "tauri": "tauri"
   },
   "dependencies": {

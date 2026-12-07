@@ -1,6 +1,6 @@
-//! One-shot manual pairing. Exchange both full certificate pins over a trusted
-//! out-of-band channel before starting. Retain the identity for as long as its
-//! pin should remain valid. Device fields are self-reported by the pinned peer.
+//! One-shot pairing with either trusted pins or first-use code comparison.
+//! Retain the identity for as long as its pin should remain valid. Device
+//! fields are self-reported by the authenticated peer.
 //! Socket scope is an explicit local IP bind, with an interface zone required
 //! for IPv6 link-local addresses. The OS selects the route for other addresses.
 
@@ -23,7 +23,10 @@ use crate::pairing_tls;
 mod tests;
 
 const MAX_FIELD: usize = 256;
-pub(crate) const PROTOCOL: &[u8] = b"linekin-pairing/1";
+const PROTOCOL: &[u8] = b"linekin-pairing/1";
+const FIRST_USE_PROTOCOL: &[u8] = b"linekin-pairing/2";
+const CODE_LABEL: &[u8] = b"EXPORTER-Linekin-Pairing-Comparison-v1";
+type Confirmation<'a> = Box<dyn FnOnce(&str) -> io::Result<bool> + 'a>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CertificatePin([u8; 32]);
@@ -77,6 +80,25 @@ impl PairingIdentity {
         })
     }
 
+    /// Restore a certificate and its matching PKCS#8 private key.
+    pub fn from_der(cert: Vec<u8>, key: Vec<u8>) -> io::Result<Self> {
+        let identity = Self {
+            cert: cert.into(),
+            key: key.into(),
+        };
+        pairing_tls::server_config(&identity, None, FIRST_USE_PROTOCOL)?;
+        Ok(identity)
+    }
+
+    pub fn certificate_der(&self) -> &[u8] {
+        self.cert.as_ref()
+    }
+
+    /// The returned bytes contain private key material and must be kept secret.
+    pub fn private_key_der(&self) -> &[u8] {
+        self.key.secret_pkcs8_der()
+    }
+
     pub fn pin(&self) -> CertificatePin {
         CertificatePin::from_certificate(&self.cert)
     }
@@ -111,7 +133,7 @@ impl PairingListener {
         if local.is_ipv4() != expected_peer.is_ipv4() {
             return Err(invalid("local and peer IP families must match"));
         }
-        let socket = scoped_socket(local)?;
+        let socket = bind_scoped_socket(local, true)?;
         socket.listen(8)?;
         let listener: TcpListener = socket.into();
         listener.set_nonblocking(true)?;
@@ -126,24 +148,14 @@ impl PairingListener {
         self.local
     }
 
-    /// Consumes the listener. The timeout covers acceptance, TLS and device exchange.
-    pub fn accept(
-        self,
-        timeout: Duration,
-        identity: &PairingIdentity,
-        pin: CertificatePin,
-        info: &DeviceInfo,
-    ) -> io::Result<AuthenticatedPeer> {
-        let deadline = deadline(timeout)?;
-        validate_pairing(identity, pin, info)?;
-        let config = pairing_tls::server_config(identity, pin)?;
-        let (stream, endpoint) = loop {
+    pub(crate) fn accept_scoped(&self, deadline: Instant) -> io::Result<(TcpStream, SocketAddr)> {
+        loop {
             let left = remaining(deadline)?;
             match self.listener.accept() {
                 Ok((stream, endpoint))
                     if peer_matches(self.local, self.expected_peer, endpoint) =>
                 {
-                    break (stream, endpoint);
+                    return Ok((stream, endpoint));
                 }
                 Ok(_) => continue,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -152,15 +164,72 @@ impl PairingListener {
                 }
                 Err(err) => return Err(err),
             }
-        };
+        }
+    }
+
+    /// Consumes the listener. The timeout covers acceptance, TLS and device exchange.
+    pub fn accept(
+        self,
+        timeout: Duration,
+        identity: &PairingIdentity,
+        pin: CertificatePin,
+        info: &DeviceInfo,
+    ) -> io::Result<AuthenticatedPeer> {
+        self.accept_inner(timeout, identity, Some(pin), info, None)
+    }
+
+    /// Accept first-use pairing. An optional discovery pin restricts the client
+    /// certificate. Approve only after comparing the displayed code on both devices.
+    /// The deadline includes the confirmation callback. The caller is responsible
+    /// for bounding the time spent inside that callback.
+    pub fn accept_first_use(
+        self,
+        timeout: Duration,
+        identity: &PairingIdentity,
+        pin: Option<CertificatePin>,
+        info: &DeviceInfo,
+        confirm: impl FnOnce(&str) -> io::Result<bool>,
+    ) -> io::Result<AuthenticatedPeer> {
+        self.accept_inner(timeout, identity, pin, info, Some(Box::new(confirm)))
+    }
+
+    fn accept_inner(
+        self,
+        timeout: Duration,
+        identity: &PairingIdentity,
+        pin: Option<CertificatePin>,
+        info: &DeviceInfo,
+        confirm: Option<Confirmation<'_>>,
+    ) -> io::Result<AuthenticatedPeer> {
+        let deadline = deadline(timeout)?;
+        validate_pairing(identity, pin, info)?;
+        let protocol = pairing_protocol(&confirm);
+        let config = pairing_tls::server_config(identity, pin, protocol)?;
+        let (stream, endpoint) = self.accept_scoped(deadline)?;
         drop(self.listener);
         let mut stream = DeadlineStream::new(stream, deadline)?;
         let mut tls = rustls::ServerConnection::new(config).map_err(io::Error::other)?;
         while tls.is_handshaking() {
             tls.complete_io(&mut stream)?;
         }
-        check_protocol(tls.alpn_protocol())?;
-        check_pin(tls.peer_certificates(), pin)?;
+        check_protocol(tls.alpn_protocol(), protocol)?;
+        let pin = check_pin(tls.peer_certificates(), pin, identity.pin())?;
+        if let Some(confirm) = confirm {
+            let context = comparison_context(
+                &mut rustls::Stream::new(&mut tls, &mut stream),
+                false,
+                pin,
+                identity.pin(),
+            )?;
+            let code =
+                comparison_code(tls.export_keying_material([0u8; 8], CODE_LABEL, Some(&context)))?;
+            exchange_confirmation(
+                &mut rustls::Stream::new(&mut tls, &mut stream),
+                &code,
+                confirm,
+                deadline,
+            )?;
+        }
         let mut tls = rustls::Stream::new(&mut tls, &mut stream);
         let peer_info = read_info(&mut tls)?;
         write_info(&mut tls, info)?;
@@ -182,8 +251,93 @@ pub fn pair_connect(
     pin: CertificatePin,
     info: &DeviceInfo,
 ) -> io::Result<AuthenticatedPeer> {
+    pair_connect_inner(local, remote, timeout, identity, pin, info, None)
+}
+
+/// Dial using a candidate pin learned via discovery. Approve only after
+/// comparing the displayed code on both devices. The deadline includes the
+/// confirmation callback. The caller is responsible for bounding the time
+/// spent inside that callback.
+pub fn pair_connect_first_use(
+    local: SocketAddr,
+    remote: SocketAddr,
+    timeout: Duration,
+    identity: &PairingIdentity,
+    pin: CertificatePin,
+    info: &DeviceInfo,
+    confirm: impl FnOnce(&str) -> io::Result<bool>,
+) -> io::Result<AuthenticatedPeer> {
+    pair_connect_inner(
+        local,
+        remote,
+        timeout,
+        identity,
+        pin,
+        info,
+        Some(Box::new(confirm)),
+    )
+}
+
+fn pair_connect_inner(
+    local: SocketAddr,
+    remote: SocketAddr,
+    timeout: Duration,
+    identity: &PairingIdentity,
+    pin: CertificatePin,
+    info: &DeviceInfo,
+    confirm: Option<Confirmation<'_>>,
+) -> io::Result<AuthenticatedPeer> {
     let deadline = deadline(timeout)?;
-    validate_pairing(identity, pin, info)?;
+    validate_pairing(identity, Some(pin), info)?;
+    let protocol = pairing_protocol(&confirm);
+    validate_endpoints(local, remote)?;
+    let config = pairing_tls::client_config(identity, Some(pin), protocol)?;
+    let socket = loop {
+        let socket = scoped_socket(local)?;
+        match socket.connect_timeout(&remote.into(), remaining(deadline)?) {
+            Ok(()) => break socket,
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                drop(socket);
+                thread::sleep(remaining(deadline)?.min(Duration::from_millis(250)));
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let mut stream = DeadlineStream::new(socket.into(), deadline)?;
+    let name = rustls::pki_types::ServerName::IpAddress(remote.ip().into());
+    let mut tls = rustls::ClientConnection::new(config, name).map_err(io::Error::other)?;
+    while tls.is_handshaking() {
+        tls.complete_io(&mut stream)?;
+    }
+    check_protocol(tls.alpn_protocol(), protocol)?;
+    let pin = check_pin(tls.peer_certificates(), Some(pin), identity.pin())?;
+    if let Some(confirm) = confirm {
+        let context = comparison_context(
+            &mut rustls::Stream::new(&mut tls, &mut stream),
+            true,
+            identity.pin(),
+            pin,
+        )?;
+        let code =
+            comparison_code(tls.export_keying_material([0u8; 8], CODE_LABEL, Some(&context)))?;
+        exchange_confirmation(
+            &mut rustls::Stream::new(&mut tls, &mut stream),
+            &code,
+            confirm,
+            deadline,
+        )?;
+    }
+    let mut tls = rustls::Stream::new(&mut tls, &mut stream);
+    write_info(&mut tls, info)?;
+    let peer_info = read_info(&mut tls)?;
+    Ok(AuthenticatedPeer {
+        pin,
+        info: peer_info,
+        endpoint: remote,
+    })
+}
+
+pub(crate) fn validate_endpoints(local: SocketAddr, remote: SocketAddr) -> io::Result<()> {
     validate_ip(local.ip())?;
     validate_ip(remote.ip())?;
     validate_scope(local)?;
@@ -198,29 +352,102 @@ pub fn pair_connect(
             return Err(invalid("link-local peer must use the selected local scope"));
         }
     }
-    let config = pairing_tls::client_config(identity, pin)?;
-    let socket = scoped_socket(local)?;
-    socket.connect_timeout(&remote.into(), remaining(deadline)?)?;
-    let mut stream = DeadlineStream::new(socket.into(), deadline)?;
-    let name = rustls::pki_types::ServerName::IpAddress(remote.ip().into());
-    let mut tls = rustls::ClientConnection::new(config, name).map_err(io::Error::other)?;
-    while tls.is_handshaking() {
-        tls.complete_io(&mut stream)?;
-    }
-    check_protocol(tls.alpn_protocol())?;
-    check_pin(tls.peer_certificates(), pin)?;
-    let mut tls = rustls::Stream::new(&mut tls, &mut stream);
-    write_info(&mut tls, info)?;
-    let peer_info = read_info(&mut tls)?;
-    Ok(AuthenticatedPeer {
-        pin,
-        info: peer_info,
-        endpoint: remote,
-    })
+    Ok(())
 }
 
-fn check_protocol(protocol: Option<&[u8]>) -> io::Result<()> {
-    if protocol == Some(PROTOCOL) {
+fn pairing_protocol(confirm: &Option<Confirmation<'_>>) -> &'static [u8] {
+    if confirm.is_some() {
+        FIRST_USE_PROTOCOL
+    } else {
+        PROTOCOL
+    }
+}
+
+// Both endpoints commit before revealing either nonce. This prevents a peer
+// from choosing its contribution after it knows the other endpoint's nonce.
+fn comparison_context(
+    tls: &mut (impl Read + Write),
+    is_client: bool,
+    client_pin: CertificatePin,
+    server_pin: CertificatePin,
+) -> io::Result<Vec<u8>> {
+    fn commit(is_client: bool, nonce: &[u8; 32]) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update(b"Linekin Pairing Nonce Commitment v1");
+        digest.update([u8::from(is_client)]);
+        digest.update(nonce);
+        digest.finalize().into()
+    }
+
+    let mut local_nonce = [0; 32];
+    rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut local_nonce)
+        .map_err(|_| io::Error::other("could not generate pairing nonce"))?;
+    tls.write_all(&commit(is_client, &local_nonce))?;
+    tls.flush()?;
+    let mut remote_commitment = [0; 32];
+    tls.read_exact(&mut remote_commitment)?;
+
+    tls.write_all(&local_nonce)?;
+    tls.flush()?;
+    let mut remote_nonce = [0; 32];
+    tls.read_exact(&mut remote_nonce)?;
+    if commit(!is_client, &remote_nonce) != remote_commitment {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid pairing nonce commitment",
+        ));
+    }
+
+    let (client_nonce, server_nonce) = if is_client {
+        (local_nonce, remote_nonce)
+    } else {
+        (remote_nonce, local_nonce)
+    };
+    Ok([client_pin.0, server_pin.0, client_nonce, server_nonce].concat())
+}
+
+fn comparison_code(exported: Result<[u8; 8], rustls::Error>) -> io::Result<String> {
+    let value = u64::from_be_bytes(exported.map_err(io::Error::other)?);
+    Ok(format!("{:06}", value % 1_000_000))
+}
+
+fn exchange_confirmation(
+    tls: &mut (impl Read + Write),
+    code: &str,
+    confirm: Confirmation<'_>,
+    deadline: Instant,
+) -> io::Result<()> {
+    remaining(deadline)?;
+    let approved = confirm(code)?;
+    remaining(deadline)?;
+    // Only send the local decision. The short code is compared out of band.
+    tls.write_all(&[u8::from(approved)])?;
+    tls.flush()?;
+    if !approved {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "pairing declined locally",
+        ));
+    }
+    let mut remote = [0];
+    tls.read_exact(&mut remote)?;
+    match remote[0] {
+        1 => Ok(()),
+        0 => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "pairing declined by peer",
+        )),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid pairing confirmation",
+        )),
+    }
+}
+
+pub(crate) fn check_protocol(protocol: Option<&[u8]>, expected: &[u8]) -> io::Result<()> {
+    if protocol == Some(expected) {
         Ok(())
     } else {
         Err(io::Error::new(
@@ -230,10 +457,15 @@ fn check_protocol(protocol: Option<&[u8]>) -> io::Result<()> {
     }
 }
 
-fn check_pin(certs: Option<&[CertificateDer<'_>]>, pin: CertificatePin) -> io::Result<()> {
+pub(crate) fn check_pin(
+    certs: Option<&[CertificateDer<'_>]>,
+    expected: Option<CertificatePin>,
+    local: CertificatePin,
+) -> io::Result<CertificatePin> {
     if let Some([cert]) = certs {
-        if CertificatePin::from_certificate(cert) == pin {
-            return Ok(());
+        let pin = CertificatePin::from_certificate(cert);
+        if pin != local && expected.is_none_or(|expected| pin == expected) {
+            return Ok(pin);
         }
     }
     Err(io::Error::new(
@@ -254,7 +486,11 @@ fn peer_matches(local: SocketAddr, expected_peer: IpAddr, endpoint: SocketAddr) 
     }
 }
 
-fn scoped_socket(local: SocketAddr) -> io::Result<Socket> {
+pub(crate) fn scoped_socket(local: SocketAddr) -> io::Result<Socket> {
+    bind_scoped_socket(local, false)
+}
+
+fn bind_scoped_socket(local: SocketAddr, listener: bool) -> io::Result<Socket> {
     let socket = Socket::new(
         Domain::for_address(local),
         Type::STREAM,
@@ -263,6 +499,12 @@ fn scoped_socket(local: SocketAddr) -> io::Result<Socket> {
     if local.is_ipv6() {
         socket.set_only_v6(true)?;
     }
+    #[cfg(unix)]
+    if listener {
+        socket.set_reuse_address(true)?;
+    }
+    #[cfg(not(unix))]
+    let _ = listener;
     socket.bind(&local.into())?;
     Ok(socket)
 }
@@ -291,10 +533,10 @@ fn validate_scope(addr: SocketAddr) -> io::Result<()> {
 
 fn validate_pairing(
     identity: &PairingIdentity,
-    pin: CertificatePin,
+    pin: Option<CertificatePin>,
     info: &DeviceInfo,
 ) -> io::Result<()> {
-    if identity.pin() == pin {
+    if Some(identity.pin()) == pin {
         return Err(invalid("peer pin must differ from local identity pin"));
     }
     if !valid_field(&info.name) || !valid_field(&info.platform) {
@@ -350,7 +592,7 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn deadline(timeout: Duration) -> io::Result<Instant> {
+pub(crate) fn deadline(timeout: Duration) -> io::Result<Instant> {
     if timeout.is_zero() {
         return Err(invalid("timeout must be positive"));
     }
@@ -359,7 +601,7 @@ fn deadline(timeout: Duration) -> io::Result<Instant> {
         .ok_or_else(|| invalid("timeout is too large"))
 }
 
-fn remaining(deadline: Instant) -> io::Result<Duration> {
+pub(crate) fn remaining(deadline: Instant) -> io::Result<Duration> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
         return Err(io::Error::new(
@@ -370,15 +612,23 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
     Ok(left)
 }
 
-struct DeadlineStream {
+pub(crate) struct DeadlineStream {
     stream: TcpStream,
     deadline: Instant,
 }
 
 impl DeadlineStream {
-    fn new(stream: TcpStream, deadline: Instant) -> io::Result<Self> {
+    pub(crate) fn new(stream: TcpStream, deadline: Instant) -> io::Result<Self> {
         stream.set_nonblocking(false)?;
         Ok(Self { stream, deadline })
+    }
+
+    pub(crate) fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+    }
+
+    pub(crate) fn shutdown(&self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 }
 

@@ -19,12 +19,9 @@ Linekin 是一款面向 macOS、Windows 和 Linux 的桌面工具，目标是通
 
 ## 当前进度
 
-项目处于原型阶段。桌面界面已接入本机主机名、系统平台、架构和应用版本，对端发现与配对待接入，macOS 已完成本地构建与启动检查。GitHub Actions 已配置 macOS、Windows 和 Ubuntu 的构建检查。
+macOS 与 Ubuntu 已在 USB CDC-NCM 链路上验证自动发现、配对和已信任设备重连。Ubuntu 有多个候选接口时，如果只有一个接口链路已激活且有 IPv6 链路本地地址，桌面端会自动选择它；如果仍无法唯一确定，请在界面选择接口。
 
-- [x] 建立桌面工程与 Rust 工作区
-- [ ] 验证真机直连并接入设备配对
-- [ ] 实现双向供网切换与失败回滚
-- [ ] 验证跨平台互通并发布安装包
+界面显示“已发现 USB 对端”表示发现成功；“安全连接已建立 · 仅 USB 直连”表示两端已连接，但未共享互联网。双向供网与失败回滚已有实现；发现成功不能替代 DNS、HTTPS 或取消后恢复的真机验收。Windows 互通与安装包发布仍待验证。
 
 ## 从源码运行
 
@@ -43,6 +40,20 @@ pnpm --filter @linekin/desktop tauri dev
 pnpm --filter @linekin/desktop tauri build --debug --no-bundle -- --locked
 cargo test --workspace --locked
 ```
+
+### Ubuntu：不依赖开发服务器的 GUI 与 headless
+
+在仓库根目录执行。先安装系统依赖并缓存锁文件指定的 Cargo 依赖；`--offline` 不会下载缺失的依赖。如果前端在另一台机器构建，请同步整个最新的 `apps/desktop/dist`，不要只复制 HTML 或与旧资源混合。
+
+```sh
+pnpm --filter @linekin/desktop build
+cargo build --offline --locked --target-dir target/offline-gui -p linekin-desktop --bin linekin-desktop --features tauri/custom-protocol
+cargo build --offline --locked --target-dir target/headless -p linekin-desktop --bin linekin-desktop
+```
+
+在图形会话中启动 `target/offline-gui/debug/linekin-desktop`。headless 使用另一个输出目录，避免覆盖 GUI；运行 `target/headless/debug/linekin-desktop --headless-sharing`（不附参数）仅打印用法。
+
+只验证发现时，无需点击供网按钮。用 `ip -6 -o addr show scope link` 核对界面显示的接口与地址，再运行 `ss -6 -uanp`：查找同一 `linekin-desktop` PID 的 UDP `43951` 发现端口和绑定到 `%接口名` 的扫描套接字。扫描套接字可能短暂出现；单独看到 `[::]:43951` 不能证明选择了哪张网卡。
 
 ## 仓库结构
 

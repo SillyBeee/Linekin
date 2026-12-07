@@ -164,12 +164,19 @@ impl LinuxNetworkManager {
             (Some("30"), None) | (Some("100"), Some(_)) => {}
             _ => return Err(NetworkError::Unavailable(interface.to_owned())),
         }
+        let link_local =
+            link_local_address((self.run)(&link_local_args(interface))?).ok_or_else(|| {
+                NetworkError::Unavailable(format!(
+                    "{interface} has no unique link-local IPv6 address"
+                ))
+            })?;
         let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
         Ok(NetworkSession {
             manager: *self,
             interface: interface.to_owned(),
             device,
             original,
+            link_local,
             name: format!("linekin-{}", uuid.trim()),
             uuid: String::new(),
             owns_profile: false,
@@ -208,6 +215,7 @@ pub struct NetworkSession {
     interface: String,
     device: PathBuf,
     original: Option<String>,
+    link_local: String,
     name: String,
     uuid: String,
     owns_profile: bool,
@@ -221,6 +229,17 @@ impl NetworkSession {
 
     pub fn mode(&self) -> Option<NetworkMode> {
         self.mode
+    }
+
+    fn ipv6_settings(&self) -> [&str; 6] {
+        [
+            "ipv6.method",
+            "manual",
+            "ipv6.addresses",
+            &self.link_local,
+            "ipv6.never-default",
+            "yes",
+        ]
     }
 
     /// Apply a mode. An unsuccessful activation attempts to restore the baseline.
@@ -258,8 +277,11 @@ impl NetworkSession {
         if self.owns_profile {
             let mut args = vec!["connection", "modify", "--temporary", "uuid", &self.uuid];
             args.extend_from_slice(&mode.settings());
+            args.extend_from_slice(&self.ipv6_settings());
             run(&args)?;
         } else {
+            // A client error can occur after NetworkManager creates the profile.
+            self.owns_profile = true;
             let mut args = vec![
                 "connection",
                 "add",
@@ -273,14 +295,9 @@ impl NetworkSession {
                 &self.name,
                 "connection.autoconnect",
                 "no",
-                "ipv6.method",
-                "link-local",
-                "ipv6.never-default",
-                "yes",
             ];
             args.extend_from_slice(&mode.settings());
-            // A client error can occur after NetworkManager creates the profile.
-            self.owns_profile = true;
+            args.extend_from_slice(&self.ipv6_settings());
             run(&args)?;
             self.resolve_profile_uuid()?;
             if self.uuid.is_empty() {
@@ -361,6 +378,23 @@ impl NetworkSession {
         }
         Ok(())
     }
+}
+
+fn link_local_args(interface: &str) -> [&str; 7] {
+    ["-e", "no", "-g", "IP6.ADDRESS", "device", "show", interface]
+}
+
+fn link_local_address(output: String) -> Option<String> {
+    let mut addresses = output.lines().filter_map(|line| {
+        let address = line.trim();
+        let (ip, prefix) = address.rsplit_once('/')?;
+        let parsed = ip.parse::<std::net::Ipv6Addr>().ok()?;
+        let prefix = prefix.parse::<u8>().ok()?;
+        let octets = parsed.octets();
+        (prefix == 64 && octets[0] == 0xfe && octets[1] & 0xc0 == 0x80).then(|| address.to_owned())
+    });
+    let address = addresses.next()?;
+    addresses.next().is_none().then_some(address)
 }
 
 fn linux_only() -> Result<(), NetworkError> {
@@ -465,6 +499,7 @@ mod tests {
             interface: IFACE.into(),
             device: device(IFACE).unwrap(),
             original: Some(OLD.into()),
+            link_local: "fe80::1234:5678:9abc:def0/64".into(),
             name: format!("linekin-{OWN}"),
             uuid: String::new(),
             owns_profile: false,
@@ -487,12 +522,16 @@ mod tests {
             &name,
             "connection.autoconnect",
             "no",
-            "ipv6.method",
-            "link-local",
-            "ipv6.never-default",
-            "yes",
         ];
         args.extend_from_slice(&mode.settings());
+        args.extend_from_slice(&[
+            "ipv6.method",
+            "manual",
+            "ipv6.addresses",
+            "fe80::1234:5678:9abc:def0/64",
+            "ipv6.never-default",
+            "yes",
+        ]);
         expect(&args, "");
         expect(
             &["-t", "-e", "no", "-f", "UUID,NAME", "connection", "show"],
@@ -512,6 +551,33 @@ mod tests {
     }
 
     #[test]
+    fn nmcli_link_local_query_disables_escape_processing() {
+        assert_eq!(
+            link_local_args(IFACE),
+            ["-e", "no", "-g", "IP6.ADDRESS", "device", "show", IFACE]
+        );
+        assert_eq!(
+            link_local_address("fe80\\:\\:1234\\:5678\\:9abc\\:def0/64\n".into()),
+            None
+        );
+        assert_eq!(
+            link_local_address("fe80::1234:5678:9abc:def0/64\n".into()),
+            Some("fe80::1234:5678:9abc:def0/64".into())
+        );
+    }
+
+    #[test]
+    fn captures_only_one_link_local_ipv6_with_64_bit_prefix() {
+        assert_eq!(
+            link_local_address("fe80::1234:5678:9abc:def0/64\n2001:db8::1/64\n".into()),
+            Some("fe80::1234:5678:9abc:def0/64".into())
+        );
+        assert_eq!(link_local_address("2001:db8::1/64\n".into()), None);
+        assert_eq!(link_local_address("fe80::1/128\n".into()), None);
+        assert_eq!(link_local_address("fe80::1/64\nfe80::2/64\n".into()), None);
+    }
+
+    #[test]
     fn mode_transitions_restore_original_uuid_and_remove_only_owned_profile() {
         let mut session = session();
         expect(ACTIVE, &format!("other:wlan0\n{OLD}:{IFACE}\n"));
@@ -527,6 +593,14 @@ mod tests {
             expect(ACTIVE, &format!("{OWN}:{IFACE}\n"));
             let mut args = vec!["connection", "modify", "--temporary", "uuid", OWN];
             args.extend_from_slice(&mode.settings());
+            args.extend_from_slice(&[
+                "ipv6.method",
+                "manual",
+                "ipv6.addresses",
+                "fe80::1234:5678:9abc:def0/64",
+                "ipv6.never-default",
+                "yes",
+            ]);
             expect(&args, "");
             expect(&activate, "");
             session.apply(mode).unwrap();

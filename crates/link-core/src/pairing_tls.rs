@@ -13,13 +13,17 @@ use crate::pairing::{CertificatePin, PairingIdentity};
 
 #[derive(Debug)]
 struct PinnedPeer {
-    pin: CertificatePin,
+    pin: Option<CertificatePin>,
     algorithms: WebPkiSupportedAlgorithms,
 }
 
 impl PinnedPeer {
     fn check(&self, leaf: &CertificateDer<'_>, chain: &[CertificateDer<'_>]) -> Result<(), Error> {
-        if chain.is_empty() && CertificatePin::from_certificate(leaf) == self.pin {
+        if chain.is_empty()
+            && self
+                .pin
+                .is_none_or(|pin| CertificatePin::from_certificate(leaf) == pin)
+        {
             Ok(())
         } else {
             Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))
@@ -53,8 +57,8 @@ macro_rules! signatures {
     };
 }
 
-// The full leaf fingerprint is the trust anchor. WebPKI still verifies the
-// TLS transcript signature to prove the peer possesses that leaf's private key.
+// Check the candidate pin when one is available. WebPKI always verifies the
+// TLS transcript signature to prove the peer possesses the leaf private key.
 impl ServerCertVerifier for PinnedPeer {
     fn verify_server_cert(
         &self,
@@ -91,7 +95,8 @@ impl ClientCertVerifier for PinnedPeer {
 
 pub(super) fn client_config(
     identity: &PairingIdentity,
-    pin: CertificatePin,
+    pin: Option<CertificatePin>,
+    protocol: &[u8],
 ) -> io::Result<Arc<ClientConfig>> {
     let provider = rustls::crypto::ring::default_provider();
     let verifier = Arc::new(PinnedPeer {
@@ -108,14 +113,15 @@ pub(super) fn client_config(
             PrivateKeyDer::Pkcs8(identity.key.clone_key()),
         )
         .map_err(io::Error::other)?;
-    config.alpn_protocols = vec![crate::pairing::PROTOCOL.to_vec()];
+    config.alpn_protocols = vec![protocol.to_vec()];
     config.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(config))
 }
 
 pub(super) fn server_config(
     identity: &PairingIdentity,
-    pin: CertificatePin,
+    pin: Option<CertificatePin>,
+    protocol: &[u8],
 ) -> io::Result<Arc<ServerConfig>> {
     let provider = rustls::crypto::ring::default_provider();
     let verifier = Arc::new(PinnedPeer {
@@ -131,7 +137,7 @@ pub(super) fn server_config(
             PrivateKeyDer::Pkcs8(identity.key.clone_key()),
         )
         .map_err(io::Error::other)?;
-    config.alpn_protocols = vec![crate::pairing::PROTOCOL.to_vec()];
+    config.alpn_protocols = vec![protocol.to_vec()];
     config.send_tls13_tickets = 0;
     Ok(Arc::new(config))
 }
