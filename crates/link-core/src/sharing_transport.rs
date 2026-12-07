@@ -9,12 +9,16 @@ use std::{
 };
 
 use crate::{
-    pairing::{self, CertificatePin, DeadlineStream, PairingIdentity, PairingListener},
+    pairing::{self, CertificatePin, DeadlineStream, DeviceInfo, PairingIdentity, PairingListener},
     pairing_tls,
     sharing::{Message, RequestId, Role, Side},
 };
 
 const PROTOCOL: &[u8] = b"linekin-sharing/2";
+const PROFILE_PROTOCOL: &[u8] = b"linekin-sharing/3";
+fn protocols(profile: Option<&DeviceInfo>) -> &'static [&'static [u8]] {
+    if profile.is_some() { &[PROFILE_PROTOCOL, PROTOCOL] } else { &[PROTOCOL] }
+}
 const FRAME_SIZE: usize = 10;
 const HEARTBEAT: [u8; FRAME_SIZE] = [0xfe; FRAME_SIZE];
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -39,8 +43,12 @@ impl SharingListener {
         identity: &PairingIdentity,
         trusted_pin: CertificatePin,
     ) -> io::Result<SharingTransport> {
+        self.accept_with_profile(timeout, identity, trusted_pin, None)
+    }
+
+    pub fn accept_with_profile(self, timeout: Duration, identity: &PairingIdentity, trusted_pin: CertificatePin, profile: Option<&DeviceInfo>) -> io::Result<SharingTransport> {
         let deadline = pairing::deadline(timeout)?;
-        let config = pairing_tls::server_config(identity, Some(trusted_pin), PROTOCOL)?;
+        let config = pairing_tls::server_config(identity, Some(trusted_pin), protocols(profile))?;
         let (socket, peer) = self.0.accept_scoped(deadline)?;
         let mut socket = DeadlineStream::new(socket, deadline)?;
         let mut tls = rustls::Connection::Server(
@@ -51,7 +59,9 @@ impl SharingListener {
             stream.write_all(&[AUTHENTICATED])?;
             stream.flush()
         })?;
+        let peer_info = exchange_profile(&mut tls, &mut socket, profile)?;
         Ok(SharingTransport {
+            peer_info,
             tls,
             socket,
             peer,
@@ -64,6 +74,7 @@ impl SharingListener {
 }
 
 pub struct SharingTransport {
+    pub peer_info: Option<DeviceInfo>,
     tls: rustls::Connection,
     socket: DeadlineStream,
     peer: SocketAddr,
@@ -81,9 +92,13 @@ impl SharingTransport {
         identity: &PairingIdentity,
         trusted_pin: CertificatePin,
     ) -> io::Result<Self> {
+        Self::connect_with_profile(local, remote, timeout, identity, trusted_pin, None)
+    }
+
+    pub fn connect_with_profile(local: SocketAddr, remote: SocketAddr, timeout: Duration, identity: &PairingIdentity, trusted_pin: CertificatePin, profile: Option<&DeviceInfo>) -> io::Result<Self> {
         let deadline = pairing::deadline(timeout)?;
         pairing::validate_endpoints(local, remote)?;
-        let config = pairing_tls::client_config(identity, Some(trusted_pin), PROTOCOL)?;
+        let config = pairing_tls::client_config(identity, Some(trusted_pin), protocols(profile))?;
         let socket = pairing::scoped_socket(local)?;
         socket.connect_timeout(&remote.into(), pairing::remaining(deadline)?)?;
         let mut socket = DeadlineStream::new(socket.into(), deadline)?;
@@ -101,7 +116,9 @@ impl SharingTransport {
         if acknowledgement != [AUTHENTICATED] {
             return Err(invalid_frame());
         }
+        let peer_info = exchange_profile(&mut tls, &mut socket, profile)?;
         Ok(Self {
+            peer_info,
             tls,
             socket,
             peer: remote,
@@ -229,9 +246,21 @@ fn handshake(
     while tls.is_handshaking() {
         tls.complete_io(socket)?;
     }
-    pairing::check_protocol(tls.alpn_protocol(), PROTOCOL)?;
+    if !matches!(tls.alpn_protocol(), Some(PROTOCOL) | Some(PROFILE_PROTOCOL)) {return Err(invalid_frame());}
     pairing::check_pin(tls.peer_certificates(), Some(trusted_pin), identity.pin())?;
     Ok(())
+}
+
+fn exchange_profile(tls: &mut rustls::Connection, socket: &mut DeadlineStream, local: Option<&DeviceInfo>) -> io::Result<Option<DeviceInfo>> {
+    if tls.alpn_protocol() != Some(PROFILE_PROTOCOL) { return Ok(None); }
+    let local = local.ok_or_else(invalid_frame)?;
+    let dialer = matches!(tls, rustls::Connection::Client(_));
+    with_stream(tls, socket, |mut stream| {
+        if dialer { pairing::write_info(&mut stream, local, true)?; stream.flush()?; }
+        let peer = pairing::read_info(&mut stream, true)?;
+        if !dialer { pairing::write_info(&mut stream, local, true)?; stream.flush()?; }
+        Ok(Some(peer))
+    })
 }
 
 fn encode(message: Message) -> io::Result<[u8; FRAME_SIZE]> {
@@ -389,6 +418,7 @@ mod tests {
         let info = pairing::DeviceInfo {
             name: "client".into(),
             platform: "test".into(),
+            details: None,
         };
         assert!(
             pairing::pair_connect(LOCAL, address, TIMEOUT, &client, server_pin, &info).is_err()

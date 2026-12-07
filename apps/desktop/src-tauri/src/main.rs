@@ -2,11 +2,22 @@
 
 use std::process::Command;
 
+mod hardware;
+
+#[tauri::command]
+async fn system_details() -> Result<hardware::SystemDetails, String> {
+    tauri::async_runtime::spawn_blocking(hardware::collect_system_details)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DeviceStatus {
     hostname: Option<String>,
     os: &'static str,
+    distro_id: Option<String>,
+    distro_like: Vec<String>,
     architecture: &'static str,
     version: &'static str,
 }
@@ -16,7 +27,10 @@ async fn device_status() -> Result<DeviceStatus, String> {
     let hostname = tauri::async_runtime::spawn_blocking(local_hostname)
         .await
         .map_err(|error| error.to_string())?;
+    let release = hardware::linux_release();
     Ok(DeviceStatus {
+        distro_id: release.get("ID").cloned(),
+        distro_like: release.get("ID_LIKE").into_iter().flat_map(|value| value.split_whitespace().map(str::to_owned)).collect(),
         hostname,
         os: std::env::consts::OS,
         architecture: std::env::consts::ARCH,
@@ -297,6 +311,7 @@ struct SharingRequestDto {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SharingStatusDto {
+    peer_profile: Option<serde_json::Value>,
     connected: bool,
     mode: SharingModeDto,
     request: Option<SharingRequestDto>,
@@ -328,6 +343,7 @@ async fn sharing_status(app: tauri::AppHandle) -> Result<SharingStatusDto, Strin
         let slot = &owners.sharing;
         let Some(managed) = slot.as_ref() else {
             return Ok(SharingStatusDto {
+                peer_profile: None,
                 connected: false,
                 mode: SharingModeDto::Direct,
                 request: None,
@@ -352,7 +368,12 @@ async fn sharing_status(app: tauri::AppHandle) -> Result<SharingStatusDto, Strin
                 link_core::sharing::Role::Receiver => "receiver",
             },
         });
+        let peer_profile = status.peer_info.and_then(|profile| {
+            let details: hardware::SystemDetails = serde_json::from_value(profile.details?).ok()?;
+            Some(serde_json::json!({"pin": managed.pin.to_string(), "name": profile.name, "platform": profile.platform, "details": details}))
+        });
         Ok(SharingStatusDto {
+            peer_profile,
             connected: status.connected,
             mode,
             request,
@@ -586,6 +607,8 @@ struct PeerDetails {
     platform: String,
     address: String,
     pin: String,
+    trusted: bool,
+    details: Option<serde_json::Value>,
 }
 
 fn pairing_audit(event: &'static str) {
@@ -624,7 +647,7 @@ async fn pair_peer(
     listen: bool,
     trusted_only: Option<bool>,
 ) -> Result<PeerDetails, String> {
-    use link_core::pairing::{pair_connect_first_use, DeviceInfo, PairingListener};
+    use link_core::pairing::{pair_connect, pair_connect_first_use, DeviceInfo, PairingListener};
     use std::{net::SocketAddr, time::Duration};
     use tauri::Emitter;
     use tauri::Manager;
@@ -686,9 +709,13 @@ async fn pair_peer(
             .map_err(|error| error.to_string())?
             .clone()
             .ok_or("请先生成本机指纹")?;
+        let mut hardware = hardware::collect_system_details();
+        hardware.usb_ipv4 = link.addresses.iter().filter_map(|address| address.split('/').next()?.parse::<std::net::Ipv4Addr>().ok()).find(|ip| !ip.is_unspecified() && !ip.is_loopback());
+        let local_details = serde_json::to_value(hardware).map_err(|error| error.to_string())?;
         let info = DeviceInfo {
             name: local_hostname().unwrap_or_else(|| "Linekin".into()),
             platform: std::env::consts::OS.into(),
+            details: Some(local_details),
         };
         let timeout = Duration::from_secs(30);
         let directory = pairing_directory(&app)?;
@@ -727,28 +754,44 @@ async fn pair_peer(
                 Ok(true)
             }
         };
-        let paired = if trusted_only == Some(true) { None } else { Some(if listen {
+        let profile_timeout = if first_use { timeout } else { Duration::from_secs(25) };
+        let paired = if listen {
             PairingListener::bind(local, remote.ip()).and_then(|listener| {
-                listener.accept_first_use(timeout, &identity, Some(pin), &info, accept_code)
+                if first_use {
+                    listener.accept_first_use(profile_timeout, &identity, Some(pin), &info, accept_code)
+                } else {
+                    listener.accept(profile_timeout, &identity, pin, &info)
+                }
             })
         } else {
             local.set_port(0);
-            pair_connect_first_use(local, remote, timeout, &identity, pin, &info, accept_code)
-        }
-        .map_err(|error| error.to_string())) };
-        if first_use {
-            if let Ok(mut pending) = approval.lock() {
-                *pending = None;
+            if first_use {
+                pair_connect_first_use(local, remote, profile_timeout, &identity, pin, &info, accept_code)
+            } else {
+                pair_connect(local, remote, profile_timeout, &identity, pin, &info)
             }
-        }
-        let paired = paired.transpose()?;
-        let endpoint = if let Some(peer) = &paired {
-            pairing_audit("protocol_success");
-            if first_use { remember_first_use(explicitly_approved, || trust::remember(&directory, pin).map_err(|e| e.to_string()))?; }
-            peer.endpoint
-        } else {
-            remote
         };
+        if first_use {
+            if let Ok(mut pending) = approval.lock() { *pending = None; }
+        }
+        let paired = match paired {
+            Ok(peer) => Some(peer),
+            Err(error) if first_use => return Err(error.to_string()),
+            Err(error) => { pairing_audit("trusted_profile_refresh_unavailable"); eprintln!("trusted profile refresh skipped: {error}"); None }
+        };
+        let endpoint = paired.as_ref().map_or(remote, |peer| {
+            pairing_audit("protocol_success");
+            peer.endpoint
+        });
+        if first_use {
+            remember_first_use(explicitly_approved, || trust::remember(&directory, pin).map_err(|e| e.to_string()))?;
+        }
+        // Never attach cached machine data to a discovery candidate. Validate the
+        // shape before handing any remote-controlled JSON to the renderer.
+        let peer_details = paired.as_ref().and_then(|peer| peer.info.details.clone())
+            .and_then(|value| serde_json::from_value::<hardware::SystemDetails>(value).ok())
+            .and_then(|details| serde_json::to_value(details).ok());
+
         let mut sharing_local = local;
         sharing_local.set_port(0);
         let expected_peer = endpoint.ip();
@@ -779,6 +822,7 @@ async fn pair_peer(
                 owners.sharing = None;
             }
             let handle = sharing_session::SharingHandle::start(sharing_session::Config {
+                local_profile: Some(info.clone()),
                 local: sharing_local,
                 expected_peer,
                 connect_to,
@@ -795,11 +839,15 @@ async fn pair_peer(
                 pin,
             });
         }
+        let cached_name = peer_details.as_ref().and_then(|data| data.get("hostname")).and_then(serde_json::Value::as_str);
+        let cached_platform = peer_details.as_ref().and_then(|data| data.get("os")).and_then(serde_json::Value::as_str);
         Ok(PeerDetails {
-            name: paired.as_ref().map_or_else(|| "已记住的设备".into(), |peer| peer.info.name.clone()),
-            platform: paired.as_ref().map_or_else(String::new, |peer| peer.info.platform.clone()),
+            name: paired.as_ref().map(|peer| peer.info.name.as_str()).or(cached_name).unwrap_or("已信任设备").to_owned(),
+            platform: paired.as_ref().map(|peer| peer.info.platform.as_str()).or(cached_platform).unwrap_or_default().to_owned(),
             address: endpoint.to_string(),
             pin: pin.to_string(),
+            trusted: true,
+            details: peer_details,
         })
     })
     .await
@@ -856,6 +904,7 @@ fn main() {
         .manage(PairingControl::default())
         .invoke_handler(tauri::generate_handler![
             device_status,
+            system_details,
             usb_link,
             reset_usb_dhcp,
             linux_network_mode,

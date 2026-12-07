@@ -15,13 +15,21 @@
 
 Linekin 是一款面向 macOS、Windows 和 Linux 的桌面工具，目标是通过支持主机间组网的 Thunderbolt / USB4 链路连接两台电脑。普通 USB-C 端口和线材的外形相同，能否建立直连取决于两端硬件、线材和操作系统的支持。
 
-计划提供三种模式：仅直连、由本机供网、由对端供网。仅直连时不通过该链路设置默认网关。
+桌面端提供三种模式：仅直连、由本机供网、由对端供网。仅直连时不通过该链路设置默认网关。
 
 ## 当前进度
 
 macOS 与 Ubuntu 已在 USB CDC-NCM 链路上验证自动发现、配对和已信任设备重连。Ubuntu 有多个候选接口时，如果只有一个接口链路已激活且有 IPv6 链路本地地址，桌面端会自动选择它；如果仍无法唯一确定，请在界面选择接口。
 
 界面显示“已发现 USB 对端”表示发现成功；“安全连接已建立 · 仅 USB 直连”表示两端已连接，但未共享互联网。双向供网与失败回滚已有实现；发现成功不能替代 DNS、HTTPS 或取消后恢复的真机验收。Windows 互通与安装包发布仍待验证。
+
+## 使用桌面端
+
+1. 接好直连线，在两端打开 Linekin。首次配对时，核对两台设备显示的六位数字，一致后在两端批准。
+2. 主界面显示所选 USB 接口和两端的 USB IPv4。点击侧栏中的设备名称可查看系统、内核、CPU、GPU、内存和存储。已信任设备重连后会通过认证连接重新交换资料。
+3. 需要共享互联网时，在主界面选择「由本机供网」或「由对端供网」，按另一端的提示确认。点击侧栏顶部的 Linekin 标志可返回主界面。
+
+Ubuntu 用户请从已登录的图形桌面启动应用，以便 NetworkManager 使用该桌面会话的授权。地址、连通性与权限排查见[直连链路检查](docs/direct-link-check.md)。
 
 ## 从源码运行
 
@@ -60,8 +68,8 @@ cargo build --offline --locked --target-dir target/headless -p linekin-desktop -
 | 目录 | 职责 |
 | --- | --- |
 | [`apps/desktop`](apps/desktop) | React / TypeScript 界面和 Tauri 2 桌面入口 |
-| [`crates/link-core`](crates/link-core) | 预留设备配对、连接协议和切换状态逻辑 |
-| [`crates/platform-net`](crates/platform-net) | 预留各系统的网卡配置与网络共享适配 |
+| [`crates/link-core`](crates/link-core) | 设备配对、连接协议和切换状态逻辑 |
+| [`crates/platform-net`](crates/platform-net) | 系统网卡配置与网络共享适配 |
 
 ## 反馈与贡献
 

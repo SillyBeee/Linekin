@@ -96,7 +96,7 @@ impl ClientCertVerifier for PinnedPeer {
 pub(super) fn client_config(
     identity: &PairingIdentity,
     pin: Option<CertificatePin>,
-    protocol: &[u8],
+    protocols: &[&[u8]],
 ) -> io::Result<Arc<ClientConfig>> {
     let provider = rustls::crypto::ring::default_provider();
     let verifier = Arc::new(PinnedPeer {
@@ -113,7 +113,7 @@ pub(super) fn client_config(
             PrivateKeyDer::Pkcs8(identity.key.clone_key()),
         )
         .map_err(io::Error::other)?;
-    config.alpn_protocols = vec![protocol.to_vec()];
+    config.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
     config.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(config))
 }
@@ -121,7 +121,7 @@ pub(super) fn client_config(
 pub(super) fn server_config(
     identity: &PairingIdentity,
     pin: Option<CertificatePin>,
-    protocol: &[u8],
+    protocols: &[&[u8]],
 ) -> io::Result<Arc<ServerConfig>> {
     let provider = rustls::crypto::ring::default_provider();
     let verifier = Arc::new(PinnedPeer {
@@ -137,7 +137,7 @@ pub(super) fn server_config(
             PrivateKeyDer::Pkcs8(identity.key.clone_key()),
         )
         .map_err(io::Error::other)?;
-    config.alpn_protocols = vec![protocol.to_vec()];
+    config.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
     config.send_tls13_tickets = 0;
     Ok(Arc::new(config))
 }

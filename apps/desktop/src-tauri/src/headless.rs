@@ -134,6 +134,7 @@ pub fn run() -> Result<(), String> {
         return Err("local USB address mismatch".into());
     }
     let h = SharingHandle::start(Config {
+        local_profile: None,
         local: local.into(),
         expected_peer: (*peer.ip()).into(),
         connect_to: (own.to_string() < other.to_string()).then_some(peer.into()),

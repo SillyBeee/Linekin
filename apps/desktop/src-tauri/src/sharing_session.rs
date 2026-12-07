@@ -49,6 +49,7 @@ fn new_generation() -> u64 {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Status {
+    pub peer_info: Option<link_core::pairing::DeviceInfo>,
     pub listening: bool,
     pub connected: bool,
     pub connection_attempts: u64,
@@ -62,6 +63,7 @@ pub struct Status {
 impl Default for Status {
     fn default() -> Self {
         Self {
+            peer_info: None,
             listening: false,
             connected: false,
             connection_attempts: 0,
@@ -77,6 +79,7 @@ impl Default for Status {
 
 #[derive(Clone)]
 pub struct Config {
+    pub local_profile: Option<link_core::pairing::DeviceInfo>,
     /// Concrete USB link-local local address, including IPv6 interface scope.
     /// Port zero or 42792 is accepted; the listener always binds 42792.
     pub local: SocketAddr,
@@ -850,18 +853,19 @@ fn run_worker(
                 SharingListener::bind(local, config.expected_peer).and_then(|listener| {
                     // This timeout bounds both accept and TLS handshake. It is long enough
                     // for authentication and retried afterwards so stop remains bounded.
-                    listener.accept(Duration::from_secs(5), &config.identity, config.trusted_pin)
+                    listener.accept_with_profile(Duration::from_secs(5), &config.identity, config.trusted_pin, config.local_profile.as_ref())
                 })
             }
             PeerDirection::Dialer(remote) => {
                 let mut local = config.local;
                 local.set_port(0);
-                SharingTransport::connect(
+                SharingTransport::connect_with_profile(
                     local,
                     remote,
                     Duration::from_secs(5),
                     &config.identity,
                     config.trusted_pin,
+                    config.local_profile.as_ref(),
                 )
             }
         };
@@ -869,6 +873,7 @@ fn run_worker(
             Ok(transport) => {
                 let side = transport.side();
                 if let Ok(mut s) = status.lock() {
+                    s.peer_info = transport.peer_info.clone();
                     s.connected = true;
                     s.listening = false;
                     s.last_error = None;
@@ -899,6 +904,7 @@ fn run_worker(
                     });
                 }
                 if let Ok(mut s) = status.lock() {
+                    s.peer_info = None;
                     s.connected = false;
                 }
                 // Never drop the dispatcher/session after a failed rollback.
@@ -958,7 +964,8 @@ fn run_worker(
     }
     if let Ok(mut s) = status.lock() {
         s.listening = false;
-        s.connected = false;
+        s.peer_info = None;
+                    s.connected = false;
         s.mode = SessionMode::Direct;
         s.request = None;
         s.awaiting_approval = false;
@@ -1029,6 +1036,7 @@ fn drive<T: Transport>(
                 let actions = d.machine.disconnect();
                 d.handle(actions, Instant::now());
                 if let Ok(mut s) = d.status.lock() {
+                    s.peer_info = None;
                     s.connected = false;
                 }
                 return false;
@@ -1690,6 +1698,7 @@ mod tests {
         let identity = Arc::new(PairingIdentity::generate().unwrap());
         let target = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), SHARING_PORT);
         let handle = SharingHandle::start(Config {
+            local_profile: None,
             local: SocketAddr::from(([127, 0, 0, 1], 0)),
             expected_peer: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             connect_to: Some(target),
@@ -1723,6 +1732,10 @@ mod tests {
         let client = Arc::new(PairingIdentity::generate().unwrap());
         let local = SocketAddr::from(([127, 0, 0, 1], 0));
         let config = |identity, trusted_pin, connect_to| Config {
+            local_profile: Some(link_core::pairing::DeviceInfo {
+                name: "USB host".into(), platform: "linux".into(),
+                details: Some(serde_json::json!({"usbIpv4": "169.254.1.2"})),
+            }),
             local,
             expected_peer: local.ip(),
             connect_to,
@@ -1731,7 +1744,7 @@ mod tests {
             trusted_pin,
         };
         let listener = SharingHandle::start(config(server.clone(), client.pin(), None)).unwrap();
-        let dialer_config = config(
+        let mut dialer_config = config(
             client,
             server.pin(),
             Some(SocketAddr::new(local.ip(), SHARING_PORT)),
@@ -1749,10 +1762,13 @@ mod tests {
         let attempts = listener.status().unwrap().connection_attempts;
         dialer.stop().unwrap();
         dialer.stop_for_replacement().unwrap();
+        dialer_config.local_profile.as_mut().unwrap().details = Some(serde_json::json!({"usbIpv4": "169.254.1.3"}));
         let replacement = SharingHandle::start(dialer_config).unwrap();
         wait(&replacement);
         wait(&listener);
         assert!(listener.status().unwrap().connection_attempts > attempts);
+        assert_eq!(listener.status().unwrap().peer_info.unwrap().details.unwrap()["usbIpv4"], "169.254.1.3");
+        assert_eq!(replacement.status().unwrap().peer_info.unwrap().details.unwrap()["usbIpv4"], "169.254.1.2");
         replacement.stop().unwrap();
         listener.stop().unwrap();
     }
@@ -1763,6 +1779,7 @@ mod tests {
         let _port = LOOPBACK_TEST_PORT.lock().unwrap();
         let identity = Arc::new(PairingIdentity::generate().unwrap());
         let handle = SharingHandle::start(Config {
+            local_profile: None,
             local: SocketAddr::from(([127, 0, 0, 1], 0)),
             expected_peer: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             connect_to: None,
@@ -1796,6 +1813,7 @@ mod tests {
     fn non_linux_non_macos_platform_reports_sharing_unsupported() {
         let identity = Arc::new(PairingIdentity::generate().unwrap());
         let config = Config {
+            local_profile: None,
             local: SocketAddr::from(([127, 0, 0, 1], SHARING_PORT)),
             expected_peer: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             connect_to: None,
@@ -1814,6 +1832,7 @@ mod tests {
         let identity = Arc::new(PairingIdentity::generate().unwrap());
         let peer: IpAddr = "169.254.2.2".parse().unwrap();
         let mut config = Config {
+            local_profile: None,
             local: SocketAddr::new("169.254.2.1".parse().unwrap(), 0),
             expected_peer: peer,
             connect_to: None,
@@ -1848,6 +1867,7 @@ mod tests {
     fn mismatched_listener_port_rejected_before_thread_start() {
         let identity = Arc::new(PairingIdentity::generate().unwrap());
         let config = Config {
+            local_profile: None,
             local: SocketAddr::from(([127, 0, 0, 1], 1234)),
             expected_peer: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             connect_to: None,

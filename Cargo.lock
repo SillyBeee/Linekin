@@ -1835,6 +1835,7 @@ dependencies = [
  "link-core",
  "platform-net",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
 ]
@@ -1845,6 +1846,7 @@ version = "0.1.0"
 dependencies = [
  "rcgen",
  "rustls",
+ "serde_json",
  "sha2",
  "socket2",
 ]

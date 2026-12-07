@@ -25,6 +25,8 @@ mod tests;
 const MAX_FIELD: usize = 256;
 const PROTOCOL: &[u8] = b"linekin-pairing/1";
 const FIRST_USE_PROTOCOL: &[u8] = b"linekin-pairing/2";
+const PEER_INFO_PROTOCOL: &[u8] = b"linekin-pairing/3";
+const MAX_PEER_INFO: usize = 64 * 1024;
 const CODE_LABEL: &[u8] = b"EXPORTER-Linekin-Pairing-Comparison-v1";
 type Confirmation<'a> = Box<dyn FnOnce(&str) -> io::Result<bool> + 'a>;
 
@@ -86,7 +88,11 @@ impl PairingIdentity {
             cert: cert.into(),
             key: key.into(),
         };
-        pairing_tls::server_config(&identity, None, FIRST_USE_PROTOCOL)?;
+        pairing_tls::server_config(
+            &identity,
+            None,
+            &[b"linekin-pairing/4", PEER_INFO_PROTOCOL, FIRST_USE_PROTOCOL],
+        )?;
         Ok(identity)
     }
 
@@ -108,6 +114,7 @@ impl PairingIdentity {
 pub struct DeviceInfo {
     pub name: String,
     pub platform: String,
+    pub details: Option<serde_json::Value>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -203,8 +210,8 @@ impl PairingListener {
     ) -> io::Result<AuthenticatedPeer> {
         let deadline = deadline(timeout)?;
         validate_pairing(identity, pin, info)?;
-        let protocol = pairing_protocol(&confirm);
-        let config = pairing_tls::server_config(identity, pin, protocol)?;
+        let protocols = pairing_protocols(&confirm);
+        let config = pairing_tls::server_config(identity, pin, &protocols)?;
         let (stream, endpoint) = self.accept_scoped(deadline)?;
         drop(self.listener);
         let mut stream = DeadlineStream::new(stream, deadline)?;
@@ -212,7 +219,16 @@ impl PairingListener {
         while tls.is_handshaking() {
             tls.complete_io(&mut stream)?;
         }
-        check_protocol(tls.alpn_protocol(), protocol)?;
+        let negotiated = tls
+            .alpn_protocol()
+            .map(Vec::from)
+            .ok_or_else(|| invalid("missing pairing protocol"))?;
+        if !protocols
+            .iter()
+            .any(|protocol| *protocol == negotiated.as_slice())
+        {
+            return Err(invalid("pairing protocol mismatch"));
+        }
         let pin = check_pin(tls.peer_certificates(), pin, identity.pin())?;
         if let Some(confirm) = confirm {
             let context = comparison_context(
@@ -231,8 +247,9 @@ impl PairingListener {
             )?;
         }
         let mut tls = rustls::Stream::new(&mut tls, &mut stream);
-        let peer_info = read_info(&mut tls)?;
-        write_info(&mut tls, info)?;
+        let include_details = includes_peer_info(&negotiated);
+        let peer_info = read_info(&mut tls, include_details)?;
+        write_info(&mut tls, info, include_details)?;
         Ok(AuthenticatedPeer {
             pin,
             info: peer_info,
@@ -289,9 +306,9 @@ fn pair_connect_inner(
 ) -> io::Result<AuthenticatedPeer> {
     let deadline = deadline(timeout)?;
     validate_pairing(identity, Some(pin), info)?;
-    let protocol = pairing_protocol(&confirm);
+    let protocols = pairing_protocols(&confirm);
     validate_endpoints(local, remote)?;
-    let config = pairing_tls::client_config(identity, Some(pin), protocol)?;
+    let config = pairing_tls::client_config(identity, Some(pin), &protocols)?;
     let socket = loop {
         let socket = scoped_socket(local)?;
         match socket.connect_timeout(&remote.into(), remaining(deadline)?) {
@@ -309,7 +326,16 @@ fn pair_connect_inner(
     while tls.is_handshaking() {
         tls.complete_io(&mut stream)?;
     }
-    check_protocol(tls.alpn_protocol(), protocol)?;
+    let negotiated = tls
+        .alpn_protocol()
+        .map(Vec::from)
+        .ok_or_else(|| invalid("missing pairing protocol"))?;
+    if !protocols
+        .iter()
+        .any(|protocol| *protocol == negotiated.as_slice())
+    {
+        return Err(invalid("pairing protocol mismatch"));
+    }
     let pin = check_pin(tls.peer_certificates(), Some(pin), identity.pin())?;
     if let Some(confirm) = confirm {
         let context = comparison_context(
@@ -328,8 +354,9 @@ fn pair_connect_inner(
         )?;
     }
     let mut tls = rustls::Stream::new(&mut tls, &mut stream);
-    write_info(&mut tls, info)?;
-    let peer_info = read_info(&mut tls)?;
+    let include_details = includes_peer_info(&negotiated);
+    write_info(&mut tls, info, include_details)?;
+    let peer_info = read_info(&mut tls, include_details)?;
     Ok(AuthenticatedPeer {
         pin,
         info: peer_info,
@@ -355,12 +382,15 @@ pub(crate) fn validate_endpoints(local: SocketAddr, remote: SocketAddr) -> io::R
     Ok(())
 }
 
-fn pairing_protocol(confirm: &Option<Confirmation<'_>>) -> &'static [u8] {
+fn pairing_protocols(confirm: &Option<Confirmation<'_>>) -> Vec<&'static [u8]> {
     if confirm.is_some() {
-        FIRST_USE_PROTOCOL
+        vec![PEER_INFO_PROTOCOL, FIRST_USE_PROTOCOL]
     } else {
-        PROTOCOL
+        vec![b"linekin-pairing/4", PROTOCOL]
     }
+}
+fn includes_peer_info(protocol: &[u8]) -> bool {
+    protocol == PEER_INFO_PROTOCOL || protocol == b"linekin-pairing/4"
 }
 
 // Both endpoints commit before revealing either nonce. This prevents a peer
@@ -540,9 +570,16 @@ fn validate_pairing(
         return Err(invalid("peer pin must differ from local identity pin"));
     }
     if !valid_field(&info.name) || !valid_field(&info.platform) {
-        return Err(invalid(
-            "device fields must contain 1–256 UTF-8 bytes and no control characters",
-        ));
+        return Err(invalid("invalid device name or platform"));
+    }
+    if let Some(details) = &info.details {
+        if !details.is_object()
+            || serde_json::to_vec(details).map_or(true, |bytes| bytes.len() > MAX_PEER_INFO)
+        {
+            return Err(invalid(
+                "peer details must be a JSON object no larger than 64 KiB",
+            ));
+        }
     }
     Ok(())
 }
@@ -551,15 +588,23 @@ fn valid_field(value: &str) -> bool {
     (1..=MAX_FIELD).contains(&value.len()) && !value.chars().any(char::is_control)
 }
 
-fn write_info(writer: &mut impl Write, info: &DeviceInfo) -> io::Result<()> {
+pub(crate) fn write_info(writer: &mut impl Write, info: &DeviceInfo, include_details: bool) -> io::Result<()> {
     for field in [&info.name, &info.platform] {
         writer.write_all(&(field.len() as u16).to_be_bytes())?;
         writer.write_all(field.as_bytes())?;
     }
+    if include_details {
+        let details = serde_json::to_vec(&info.details).map_err(io::Error::other)?;
+        if details.len() > MAX_PEER_INFO {
+            return Err(invalid("peer details exceed 64 KiB"));
+        }
+        writer.write_all(&(details.len() as u32).to_be_bytes())?;
+        writer.write_all(&details)?;
+    }
     writer.flush()
 }
 
-fn read_info(reader: &mut impl Read) -> io::Result<DeviceInfo> {
+pub(crate) fn read_info(reader: &mut impl Read, include_details: bool) -> io::Result<DeviceInfo> {
     fn read_field(reader: &mut impl Read) -> io::Result<String> {
         let mut size = [0; 2];
         reader.read_exact(&mut size)?;
@@ -582,9 +627,36 @@ fn read_info(reader: &mut impl Read) -> io::Result<DeviceInfo> {
         }
         Ok(field)
     }
+    let name = read_field(reader)?;
+    let platform = read_field(reader)?;
+    let details = if include_details {
+        let mut size = [0; 4];
+        reader.read_exact(&mut size)?;
+        let size = u32::from_be_bytes(size) as usize;
+        if size == 0 || size > MAX_PEER_INFO {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid peer details length",
+            ));
+        }
+        let mut bytes = vec![0; size];
+        reader.read_exact(&mut bytes)?;
+        let details: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if !details.is_object() && !details.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "peer details must be an object",
+            ));
+        }
+        (!details.is_null()).then_some(details)
+    } else {
+        None
+    };
     Ok(DeviceInfo {
-        name: read_field(reader)?,
-        platform: read_field(reader)?,
+        name,
+        platform,
+        details,
     })
 }
 

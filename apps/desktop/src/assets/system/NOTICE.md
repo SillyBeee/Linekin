@@ -1,0 +1,1 @@
+The platform silhouettes are sourced from [Simple Icons 13.0.0](https://github.com/simple-icons/simple-icons/tree/13.0.0), distributed under CC0-1.0. Product names and trademarks belong to their holders. The Windows grid and generic device outline are local geometry.

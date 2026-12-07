@@ -7,6 +7,7 @@ fn info(name: &str) -> DeviceInfo {
     DeviceInfo {
         name: name.into(),
         platform: "test OS".into(),
+        details: None,
     }
 }
 
@@ -33,6 +34,78 @@ fn pin_round_trips_and_rejects_short_or_invalid_input() {
     );
     assert!(pin.to_string()[..63].parse::<CertificatePin>().is_err());
     assert!("x".repeat(64).parse::<CertificatePin>().is_err());
+}
+
+#[test]
+fn first_use_tls_shares_profile_only_after_both_code_approvals() {
+    let (client, server) = identities();
+    let (client_pin, server_pin) = (client.pin(), server.pin());
+    let profile = serde_json::json!({"os":"linux","distroId":"ubuntu","gpus":["Intel GPU"]});
+    let server_info = DeviceInfo {
+        name: "Ubuntu".into(),
+        platform: "linux".into(),
+        details: Some(profile.clone()),
+    };
+    let client_info = DeviceInfo {
+        name: "Mac".into(),
+        platform: "macos".into(),
+        details: Some(serde_json::json!({"os":"macos","cpu":"Apple M4"})),
+    };
+    let listener = PairingListener::bind(LOOPBACK, LOOPBACK.ip()).unwrap();
+    let addr = listener.local_addr();
+    let server_thread = thread::spawn(move || {
+        listener.accept_first_use(TIMEOUT, &server, Some(client_pin), &server_info, |_| {
+            Ok(true)
+        })
+    });
+    let client = pair_connect_first_use(
+        LOOPBACK,
+        addr,
+        TIMEOUT,
+        &client,
+        server_pin,
+        &client_info,
+        |_| Ok(true),
+    )
+    .unwrap();
+    let server = server_thread.join().unwrap().unwrap();
+    assert_eq!(
+        client.info.details,
+        Some(serde_json::json!({"os":"linux","distroId":"ubuntu","gpus":["Intel GPU"]}))
+    );
+    assert_eq!(
+        server.info.details,
+        Some(serde_json::json!({"os":"macos","cpu":"Apple M4"}))
+    );
+}
+
+#[test]
+fn trusted_pin_profile_refresh_is_mutually_authenticated_and_unprompted() {
+    let (client, server) = identities();
+    let (client_pin, server_pin) = (client.pin(), server.pin());
+    let server_info = DeviceInfo {
+        name: "Trusted peer".into(),
+        platform: "linux".into(),
+        details: Some(serde_json::json!({"os":"linux","distroId":"debian"})),
+    };
+    let client_info = DeviceInfo {
+        name: "Local".into(),
+        platform: "macos".into(),
+        details: Some(serde_json::json!({"os":"macos"})),
+    };
+    let listener = PairingListener::bind(LOOPBACK, LOOPBACK.ip()).unwrap();
+    let addr = listener.local_addr();
+    let server_thread =
+        thread::spawn(move || listener.accept(TIMEOUT, &server, client_pin, &server_info));
+    let client = pair_connect(LOOPBACK, addr, TIMEOUT, &client, server_pin, &client_info).unwrap();
+    assert_eq!(
+        client.info.details,
+        Some(serde_json::json!({"os":"linux","distroId":"debian"}))
+    );
+    assert_eq!(
+        server_thread.join().unwrap().unwrap().info.details,
+        Some(serde_json::json!({"os":"macos"}))
+    );
 }
 
 #[test]
@@ -215,7 +288,7 @@ fn invalid_scope_and_metadata_are_rejected() {
         &[0, 1, b'\n'],
         &[0, 2, b'a'],
     ] {
-        assert!(read_info(&mut &bad_frame[..]).is_err());
+        assert!(read_info(&mut &bad_frame[..], false).is_err());
     }
     let (client, server) = identities();
     let addr = SocketAddr::new(LOOPBACK.ip(), 9);

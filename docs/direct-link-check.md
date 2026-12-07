@@ -35,3 +35,18 @@ Ubuntu → Mac 隔离复测使用 `en3` 的临时静态地址 `10.42.0.250/24`�
 Ubuntu → Mac 的 DHCP 实测中，在 Ubuntu 启动共享后刷新 `en3`，Mac 获得 `10.42.0.200`，网关和 DNS 均为 `10.42.0.1`。Wi-Fi 仍是默认出口，USB 网关的 DNS 作为 `en3` 的接口专属解析器出现。普通 HTTPS 请求和绑定 `en3` 的 HTTPS 请求均返回 `200`。Ubuntu 退出共享而 USB 保持连接时，Mac 保留旧租约和 DNS。对 `en3` 执行 `ipconfig set en3 NONE` 再执行 `ipconfig set en3 DHCP` 后，旧 DNS 消失，Wi-Fi 公网 HTTPS 返回 `200`。
 
 脚本只读取本机状态。输出可能包含 IP、MAC 地址和设备标识，提交公开报告前请遮盖这些字段。
+
+## 核对 USB IPv4 与供网权限
+
+macOS 用 `ifconfig <USB接口>` 查看地址和掩码，Ubuntu 用 `ip -4 addr show dev <USB接口>` 查看地址和前缀长度。如果两端都是 `169.254.x.x/16`，即使第三段不同也在同一子网。用以下命令绑定接口，分别验证两个方向。
+
+```sh
+# macOS
+ping -b <USB接口> -c 3 <Ubuntu的USB地址>
+# Ubuntu
+ping -I <USB接口> -c 3 <Mac的USB地址>
+```
+
+验证供网时，在接收端检查默认路由是否经过 USB，随后测试 DNS 和 HTTPS。取消共享后再次检查路由是否恢复。
+
+如果 Ubuntu 报 `Failed to add ... connection: Insufficient privileges`，请从已登录的 Ubuntu 桌面重新打开 Linekin。在该桌面的终端运行 `nmcli general permissions`，检查 `network-control` 和 `settings.modify.system` 两项。SSH 启动的进程即使能打开图形窗口，也可能使用不同的会话授权。
