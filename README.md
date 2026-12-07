@@ -37,6 +37,8 @@ macOS 与 Ubuntu 已在 USB CDC-NCM 链路上验证自动发现、配对和已�
 
 Ubuntu 用户请从已登录的图形桌面启动应用，以便 NetworkManager 使用该桌面会话的授权。地址、连通性与权限排查见[直连链路检查](docs/direct-link-check.md)。
 
+如果 Ubuntu 能枚举 Apple `05ac:1905`，但内核没有生成 USB 网卡，可以使用[Linux 用户态 CDC-NCM 后端](packaging/linux-ncm/README.md)。该后端用 libusb 和 TAP 工作，不需要临时内核模块；已有原生驱动绑定时不会接管。若两张 TAP 同时出现，可在桌面设置中选择接口。原生链路与用户态链路的验证结果请分开看，见[用户态后端双机验收记录](docs/linux-ncm-acceptance.md)。
+
 ## 从源码运行
 
 准备 Node.js 24、[根清单指定版本的 pnpm](package.json)、Rust stable 及对应平台的 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)。

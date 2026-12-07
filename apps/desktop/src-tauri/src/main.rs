@@ -55,6 +55,10 @@ fn local_hostname() -> Option<String> {
 
 #[derive(serde::Serialize)]
 struct UsbLink {
+    #[serde(rename = "userspaceTap")]
+    userspace_tap: bool,
+    #[serde(rename = "nmManaged")]
+    nm_managed: Option<bool>,
     interface: String,
     active: Option<bool>,
     addresses: Vec<String>,
@@ -63,6 +67,8 @@ struct UsbLink {
 #[cfg(target_os = "macos")]
 fn parse_usb_link(interface: &str, output: &str) -> UsbLink {
     let mut link = UsbLink {
+        userspace_tap: false,
+        nm_managed: None,
         interface: interface.to_owned(),
         active: None,
         addresses: Vec::new(),
@@ -186,6 +192,8 @@ async fn usb_link(interface: String) -> Result<Option<UsbLink>, String> {
                 .into_iter()
                 .find(|candidate| candidate.name == interface)
                 .map(|candidate| UsbLink {
+                    userspace_tap: candidate.userspace_tap,
+                    nm_managed: candidate.nm_managed,
                     interface: candidate.name,
                     active: match candidate.operstate.as_str() {
                         "up" => Some(true),

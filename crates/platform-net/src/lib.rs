@@ -34,8 +34,10 @@ impl NetworkMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkInterface {
     pub name: String,
+    pub userspace_tap: bool,
+    pub nm_managed: Option<bool>,
     pub operstate: String,
-    /// IPv4 and IPv6 addresses with CIDR prefixes, as reported by NetworkManager.
+    /// IPv4 and IPv6 addresses with CIDR prefixes, as reported by the kernel.
     pub addresses: Vec<String>,
 }
 
@@ -93,7 +95,7 @@ type Runner = fn(&[&str]) -> Result<String, NetworkError>;
 #[derive(Clone, Copy)]
 pub struct LinuxNetworkManager {
     run: Runner,
-    resolve_device: fn(&str) -> Result<PathBuf, NetworkError>,
+    resolve_device: fn(&str) -> Result<Device, NetworkError>,
 }
 
 impl Default for LinuxNetworkManager {
@@ -119,38 +121,26 @@ impl LinuxNetworkManager {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            if ncm_device(&name).is_err() {
+            let Ok(device) = ncm_device(&name) else {
                 continue;
-            }
+            };
             let operstate = fs::read_to_string(entry.path().join("operstate"))?;
-            let addresses = (self.run)(&[
-                "-t",
-                "-m",
-                "multiline",
-                "-e",
-                "no",
-                "-f",
-                "IP4.ADDRESS,IP6.ADDRESS",
-                "device",
-                "show",
-                &name,
-            ])?;
+            // The external daemon owns the TAP. NM may report no addresses when
+            // unmanaged; pairing requires only the kernel address, not NM ownership.
+            let addresses = kernel_addresses(&name)?;
+            let nm_managed = (self.run)(&["-g", "GENERAL.STATE", "device", "show", &name])
+                .ok()
+                .and_then(|state| state.split_whitespace().next()?.parse::<u32>().ok())
+                .map(|code| code > 10);
             interfaces.push(NetworkInterface {
                 name,
+                userspace_tap: matches!(device, Device::Tap(_)),
+                nm_managed,
                 operstate: operstate.trim().to_owned(),
-                addresses: addresses
-                    .lines()
-                    .filter_map(|line| {
-                        let (key, address) = line.split_once(':')?;
-                        (key.starts_with("IP4.ADDRESS[") || key.starts_with("IP6.ADDRESS["))
-                            .then_some(address)
-                            .filter(|address| address.contains('/'))
-                            .map(str::to_owned)
-                    })
-                    .collect(),
+                addresses,
             });
         }
-        interfaces.sort_by(|left, right| left.name.cmp(&right.name));
+        interfaces.sort_by(|a, b| (a.userspace_tap, &a.name).cmp(&(b.userspace_tap, &b.name)));
         Ok(interfaces)
     }
 
@@ -159,19 +149,34 @@ impl LinuxNetworkManager {
         linux_only()?;
         let device = (self.resolve_device)(interface)?;
         let state = (self.run)(&["-g", "GENERAL.STATE", "device", "show", interface])?;
+        if state.split_whitespace().next() == Some("10") {
+            return Err(NetworkError::Unavailable(format!(
+                "{interface}: unmanaged；请先由管理员显式允许 NetworkManager 管理此接口"
+            )));
+        }
         let original = self.active(interface)?;
         match (state.split_whitespace().next(), original.as_ref()) {
             (Some("30"), None) | (Some("100"), Some(_)) => {}
             _ => return Err(NetworkError::Unavailable(interface.to_owned())),
         }
-        let link_local =
-            link_local_address((self.run)(&link_local_args(interface))?).ok_or_else(|| {
-                NetworkError::Unavailable(format!(
-                    "{interface} has no unique link-local IPv6 address"
-                ))
-            })?;
+        let addresses = if matches!(device, Device::Tap(_)) {
+            kernel_addresses(interface)?.join("\n")
+        } else {
+            (self.run)(&link_local_args(interface))?
+        };
+        let link_local = link_local_address(addresses).ok_or_else(|| {
+            NetworkError::Unavailable(format!("{interface} has no unique link-local IPv6 address"))
+        })?;
         let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+        let tap_eui64 = matches!(device, Device::Tap(_))
+            && fs::read_to_string(
+                PathBuf::from("/sys/class/net")
+                    .join(interface)
+                    .join("address"),
+            )
+            .is_ok_and(|mac| eui64_matches(&mac, &link_local));
         Ok(NetworkSession {
+            tap_eui64,
             manager: *self,
             interface: interface.to_owned(),
             device,
@@ -213,7 +218,8 @@ impl LinuxNetworkManager {
 pub struct NetworkSession {
     manager: LinuxNetworkManager,
     interface: String,
-    device: PathBuf,
+    device: Device,
+    tap_eui64: bool,
     original: Option<String>,
     link_local: String,
     name: String,
@@ -288,7 +294,11 @@ impl NetworkSession {
                 "save",
                 "no",
                 "type",
-                "ethernet",
+                if matches!(self.device, Device::Tap(_)) {
+                    "tun"
+                } else {
+                    "ethernet"
+                },
                 "ifname",
                 &self.interface,
                 "con-name",
@@ -296,6 +306,12 @@ impl NetworkSession {
                 "connection.autoconnect",
                 "no",
             ];
+            if matches!(self.device, Device::Tap(_)) {
+                args.extend_from_slice(&["tun.mode", "tap", "tun.pi", "no"]);
+                if self.tap_eui64 {
+                    args.extend_from_slice(&["ipv6.addr-gen-mode", "eui64"]);
+                }
+            }
             args.extend_from_slice(&mode.settings());
             args.extend_from_slice(&self.ipv6_settings());
             run(&args)?;
@@ -405,7 +421,18 @@ fn linux_only() -> Result<(), NetworkError> {
     }
 }
 
-fn ncm_device(name: &str) -> Result<PathBuf, NetworkError> {
+#[derive(Debug, PartialEq, Eq)]
+enum Device {
+    Native(PathBuf),
+    // The daemon can recreate a TAP with the same name; never restore across generations.
+    Tap(u32),
+}
+
+fn ncm_device(name: &str) -> Result<Device, NetworkError> {
+    resolve_at(std::path::Path::new("/sys/class/net"), name)
+}
+
+fn resolve_at(net: &std::path::Path, name: &str) -> Result<Device, NetworkError> {
     let invalid = || NetworkError::InvalidInterface(name.to_owned());
     if name.is_empty()
         || name.len() > 15
@@ -418,15 +445,112 @@ fn ncm_device(name: &str) -> Result<PathBuf, NetworkError> {
     {
         return Err(invalid());
     }
-    let device = PathBuf::from("/sys/class/net").join(name).join("device");
-    let driver = device
+    let interface = net.join(name);
+    let device = interface.join("device");
+    if device
         .join("driver")
         .canonicalize()
-        .map_err(|_| invalid())?;
-    if driver.file_name().and_then(|name| name.to_str()) != Some("cdc_ncm") {
+        .ok()
+        .as_deref()
+        .and_then(std::path::Path::file_name)
+        .and_then(|n| n.to_str())
+        == Some("cdc_ncm")
+    {
+        return device
+            .canonicalize()
+            .map(Device::Native)
+            .map_err(|_| invalid());
+    }
+    if !matches!(name, "lk-ncm0" | "lk-ncm2") {
         return Err(invalid());
     }
-    device.canonicalize().map_err(|_| invalid())
+    let read = |key| fs::read_to_string(interface.join(key)).map_err(|_| invalid());
+    let flags = read("tun_flags")?;
+    let flags =
+        u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).map_err(|_| invalid())?;
+    if flags & 3 != 2 || read("ifalias")?.trim_end_matches('\n') != "linekin:cdc-ncm:05ac:1905" {
+        return Err(invalid());
+    }
+    let index = read("ifindex")?
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| invalid())?;
+    if index == 0 {
+        Err(invalid())
+    } else {
+        Ok(Device::Tap(index))
+    }
+}
+
+// Avoid an additional stable-privacy link-local address on activation when
+// the existing session is already bound to this daemon MAC's EUI-64 address.
+fn eui64_matches(mac: &str, address: &str) -> bool {
+    let Some((ip, "64")) = address.split_once('/') else {
+        return false;
+    };
+    let Ok(ip) = ip.parse::<std::net::Ipv6Addr>() else {
+        return false;
+    };
+    let mut bytes = [0u8; 6];
+    let mut fields = mac.trim().split(':');
+    for byte in &mut bytes {
+        let Some(field) = fields.next() else {
+            return false;
+        };
+        let Ok(value) = u8::from_str_radix(field, 16) else {
+            return false;
+        };
+        *byte = value;
+    }
+    fields.next().is_none()
+        && ip.octets()
+            == [
+                0xfe,
+                0x80,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                bytes[0] ^ 2,
+                bytes[1],
+                bytes[2],
+                0xff,
+                0xfe,
+                bytes[3],
+                bytes[4],
+                bytes[5],
+            ]
+}
+
+fn parse_ip_addresses(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            words.next()?; // ifindex
+            words.next()?; // interface
+            if !matches!(words.next()?, "inet" | "inet6") {
+                return None;
+            }
+            let addr = words.next()?;
+            if words.any(|w| matches!(w, "tentative" | "dadfailed")) {
+                return None;
+            }
+            Some(addr.to_owned())
+        })
+        .collect()
+}
+
+fn kernel_addresses(interface: &str) -> Result<Vec<String>, NetworkError> {
+    let output = Command::new("ip")
+        .args(["-o", "address", "show", "dev", interface])
+        .output()?;
+    if !output.status.success() {
+        return Err(NetworkError::Unavailable(interface.to_owned()));
+    }
+    Ok(parse_ip_addresses(&String::from_utf8_lossy(&output.stdout)))
 }
 
 fn nmcli(args: &[&str]) -> Result<String, NetworkError> {
@@ -488,8 +612,8 @@ mod tests {
     }
 
     fn session() -> NetworkSession {
-        fn device(_: &str) -> Result<PathBuf, NetworkError> {
-            Ok(PathBuf::from("/devices/test-ncm"))
+        fn device(_: &str) -> Result<Device, NetworkError> {
+            Ok(Device::Native(PathBuf::from("/devices/test-ncm")))
         }
         NetworkSession {
             manager: LinuxNetworkManager {
@@ -498,6 +622,7 @@ mod tests {
             },
             interface: IFACE.into(),
             device: device(IFACE).unwrap(),
+            tap_eui64: false,
             original: Some(OLD.into()),
             link_local: "fe80::1234:5678:9abc:def0/64".into(),
             name: format!("linekin-{OWN}"),
@@ -508,6 +633,10 @@ mod tests {
     }
 
     fn expect_add(mode: NetworkMode) {
+        expect_add_for(mode, false);
+    }
+
+    fn expect_add_for(mode: NetworkMode, tap: bool) {
         let name = format!("linekin-{OWN}");
         let mut args = vec![
             "connection",
@@ -515,7 +644,7 @@ mod tests {
             "save",
             "no",
             "type",
-            "ethernet",
+            if tap { "tun" } else { "ethernet" },
             "ifname",
             IFACE,
             "con-name",
@@ -523,6 +652,9 @@ mod tests {
             "connection.autoconnect",
             "no",
         ];
+        if tap {
+            args.extend_from_slice(&["tun.mode", "tap", "tun.pi", "no"]);
+        }
         args.extend_from_slice(&mode.settings());
         args.extend_from_slice(&[
             "ipv6.method",
@@ -548,6 +680,45 @@ mod tests {
 
     fn assert_complete() {
         RESPONSES.with_borrow(|responses| assert!(responses.is_empty()));
+    }
+
+    #[test]
+    fn only_preserves_eui64_generation_for_matching_source() {
+        assert!(eui64_matches(
+            "a6:67:3e:25:45:b2\n",
+            "fe80::a467:3eff:fe25:45b2/64"
+        ));
+        assert!(!eui64_matches("a6:67:3e:25:45:b2", "fe80::42/64"));
+    }
+
+    #[test]
+    fn kernel_addresses_include_unmanaged_taps_but_not_tentative_addresses() {
+        let text = "9: lk-ncm0    inet 192.0.2.1/24 scope global lk-ncm0\n9: lk-ncm0    inet6 fe80::42/64 scope link\n9: lk-ncm0    inet6 fe80::43/64 scope link tentative";
+        assert_eq!(parse_ip_addresses(text), ["192.0.2.1/24", "fe80::42/64"]);
+    }
+
+    #[test]
+    fn only_accepts_partner_taps_and_distinguishes_recreated_devices() {
+        let root = std::env::temp_dir().join(format!("linekin-tap-test-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        for name in ["lk-ncm0", "lk-ncm2", "lk-ncm1", "tap0"] {
+            let dir = root.join(name);
+            fs::create_dir(&dir).unwrap();
+            let write = |key, value| fs::write(dir.join(key), value).unwrap();
+            write("tun_flags", "0x1002\n");
+            write("ifindex", "42\n");
+            write("ifalias", "unrelated\n");
+            assert!(resolve_at(&root, name).is_err());
+            write("ifalias", "linekin:cdc-ncm:05ac:1905\n");
+            if matches!(name, "lk-ncm0" | "lk-ncm2") {
+                assert_eq!(resolve_at(&root, name).unwrap(), Device::Tap(42));
+                write("ifindex", "43\n");
+                assert_eq!(resolve_at(&root, name).unwrap(), Device::Tap(43));
+                write("tun_flags", "0x1001\n");
+            }
+            assert!(resolve_at(&root, name).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -610,6 +781,23 @@ mod tests {
         session.rollback().unwrap();
         session.rollback().unwrap();
         assert_eq!(session.mode(), None);
+        assert_complete();
+    }
+
+    #[test]
+    fn tap_sharing_uses_tap_profile_and_restores_only_same_generation() {
+        let mut session = session();
+        session.device = Device::Tap(42);
+        session.manager.resolve_device = |_| Ok(Device::Tap(42));
+        expect(ACTIVE, &format!("{OLD}:{IFACE}\n"));
+        expect_add_for(NetworkMode::Share, true);
+        expect(&["connection", "up", "uuid", OWN, "ifname", IFACE], "");
+        session.apply(NetworkMode::Share).unwrap();
+        session.manager.resolve_device = |_| Ok(Device::Tap(43));
+        expect(ACTIVE, &format!("{OWN}:{IFACE}\n"));
+        expect(PROFILES, &format!("{OWN}\n"));
+        expect(&["connection", "delete", "uuid", OWN], "");
+        assert!(matches!(session.rollback(), Err(NetworkError::Conflict(_))));
         assert_complete();
     }
 

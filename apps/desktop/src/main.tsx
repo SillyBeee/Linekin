@@ -6,6 +6,7 @@ import "./styles.css";
 import WindowChrome from "./WindowChrome";
 import SystemDetails, { type SystemDetailsData } from "./SystemDetails";
 import SystemMark from "./SystemMark";
+import { linkLocalV6, selectUsbLink, type UsbLink } from "./usbLink";
 
 const brandLogo = new URL("../src-tauri/icons/icon.png", import.meta.url).href;
 
@@ -17,7 +18,6 @@ type ShareRole = "supplier" | "receiver";
 type PeerProfile = Pick<Peer, "pin" | "name" | "platform"> & { details: SystemDetailsData };
 type SharingStatus = { peerProfile?: PeerProfile | null; connected: boolean; mode: "direct" | "localShares" | "peerShares"; request: null | { id: string; role: ShareRole }; awaitingApproval: boolean; lastError: string | null; supplierAvailable: boolean; supplierUnavailableReason: string | null; restoring: boolean; rollbackError: string | null };
 const emptySharingStatus: SharingStatus = { connected: false, mode: "direct", request: null, awaitingApproval: false, lastError: null, supplierAvailable: false, supplierUnavailableReason: null, restoring: false, rollbackError: null };
-type UsbLink = { interface: string; active: boolean | null; addresses: string[] };
 const icon = (name: string) => <svg className="ic" aria-hidden="true"><use href={`#${name}`} /></svg>;
 const platformIcon = (os?: string) => icon(os === "linux" ? "linux" : "mac");
 
@@ -58,7 +58,6 @@ function SharingControls({ peer, interfaceName, localIP, setPeer }: { peer?: Pee
      {status.rollbackError && <p className="notice" role="alert">网络恢复失败：{status.rollbackError}。请重试恢复，暂不要拔线或退出应用。</p>}{status.lastError && <p role="alert">协同供网失败：{status.lastError}</p>}{error && <p role="alert">{error}</p>}
    </section>;
 }
-function linkLocalV6(addresses: string[]) { return addresses.map((address) => address.split("/")[0].split("%")[0]).find((address) => /^fe[89ab][0-9a-f]:/i.test(address)); }
 function canReconnect(status: SharingStatus) { return !status.connected && status.mode === "direct" && !status.request && !status.restoring && !status.rollbackError; }
 function PairingForm({ addresses, interfaceName, peer, setPeer }: { addresses: string[]; interfaceName: string; peer?: Peer; setPeer: (peer?: Peer) => void }) {
   const [candidates, setCandidates] = useState<DiscoveredCandidate[]>([]); const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [scanError, setScanError] = useState(""); const [comparisonCode, setComparisonCode] = useState("");
@@ -79,11 +78,10 @@ function PairingForm({ addresses, interfaceName, peer, setPeer }: { addresses: s
     <SharingControls key={peer?.pin} peer={peer} interfaceName={interfaceName} localIP={local} setPeer={setPeer} />
   </>;
 }
-function selectUsbLink(links: (UsbLink | null)[]): UsbLink | null { if (links.length === 1) return links[0]; const usable = links.filter((link) => link?.active && linkLocalV6(link.addresses)); return usable.length === 1 ? usable[0] : null; }
 function App() {
   const [manualInterface, setManualInterface] = useState(""); const [interfaceInput, setInterfaceInput] = useState(""); const [interfaces, setInterfaces] = useState<string[]>([]); const [refreshKey, setRefreshKey] = useState(0); const [interfaceError, setInterfaceError] = useState(""); const [link, setLink] = useState<UsbLink | null>(); const [linkFailed, setLinkFailed] = useState(false); const [resetting, setResetting] = useState(false); const [resetMessage, setResetMessage] = useState(""); const [device, setDevice] = useState<DeviceStatus>(); const [failed, setFailed] = useState(false); const [peer, setPeer] = useState<Peer>(); const [page, setPage] = useState<"home" | "settings" | "interfaces" | "diagnostics" | "device" | "peer">("home"); const [collapsed, setCollapsed] = useState(false);
   const interfaceName = manualInterface || link?.interface || "";
-  useEffect(() => { let active = true; let timer: ReturnType<typeof setTimeout>; async function refresh() { try { if (manualInterface) { const status = await invoke<UsbLink | null>("usb_link", { interface: manualInterface }); if (active) setLink(status); } else { const names = await invoke<string[]>("usb_interfaces"); if (!active) return; setInterfaces(names); const links = await Promise.all(names.map((name) => invoke<UsbLink | null>("usb_link", { interface: name }))); if (active) setLink(selectUsbLink(links)); } if (active) { setLinkFailed(false); setInterfaceError(""); } } catch (reason) { if (active) { setLinkFailed(true); setInterfaceError(String(reason)); } } finally { if (active) timer = setTimeout(refresh, 2500); } } void refresh(); return () => { active = false; clearTimeout(timer); }; }, [manualInterface, refreshKey]);
+  useEffect(() => { let active = true; let timer: ReturnType<typeof setTimeout>; async function refresh() { try { if (manualInterface) { const status = await invoke<UsbLink | null>("usb_link", { interface: manualInterface }); if (active) setLink(status); } else { const names = await invoke<string[]>("usb_interfaces"); if (!active) return; setInterfaces(names); const links = await Promise.all(names.map((name) => invoke<UsbLink | null>("usb_link", { interface: name }))); if (active) setLink(current => selectUsbLink(links, current?.interface)); } if (active) { setLinkFailed(false); setInterfaceError(""); } } catch (reason) { if (active) { setLinkFailed(true); setInterfaceError(String(reason)); } } finally { if (active) timer = setTimeout(refresh, 2500); } } void refresh(); return () => { active = false; clearTimeout(timer); }; }, [manualInterface, refreshKey]);
   useEffect(() => { let active = true; invoke<DeviceStatus>("device_status").then((status) => { if (active) setDevice(status); }, () => { if (active) setFailed(true); }); return () => { active = false; }; }, []);
   function chooseInterface(name: string) { setManualInterface(name); setInterfaceInput(name); setLink(undefined); setLinkFailed(false); setResetMessage(""); setPeer(undefined); setRefreshKey((key) => key + 1); }
   async function restoreNetwork() { setResetting(true); setResetMessage(""); try { await invoke("linux_network_mode", { interface: interfaceName, mode: "restore" }); setResetMessage("已请求恢复 Linekin 管理前的 USB 网络配置。"); } catch (reason) { setResetMessage(`恢复原配置失败：${String(reason)}`); } finally { setResetting(false); } }
@@ -151,6 +149,8 @@ function App() {
         <header className="page-heading"><h1>连接诊断</h1></header>
         <dl className="diagnostic-list">
           <dt>USB 接口</dt><dd>{interfaceName || "未选择"}</dd>
+          <dt>链路后端</dt><dd>{!link || linkFailed ? "未确定" : link.userspaceTap ? "用户态 CDC-NCM（TAP）" : "原生 USB 网络接口"}</dd>
+          {device?.os === "linux" && <><dt>NetworkManager</dt><dd>{link?.nmManaged === false ? "未托管：可直连配对；供网前请让管理员显式启用此接口。" : link?.nmManaged ? "已托管" : "未知"}</dd></>}
           <dt>链路状态</dt><dd>{linkFailed ? "读取失败" : link?.active === true ? "已激活" : link?.active === false ? "未激活" : "未确定"}</dd>
           <dt>本机 IPv4</dt><dd>{localIPv4(addresses) || "暂无地址"}</dd>
           <dt>对端 IPv4</dt><dd>{diagnostics?.connected ? diagnostics.peerProfile?.details.usbIpv4 || "暂无地址" : "—"}</dd>
@@ -170,6 +170,7 @@ function App() {
     </div>
     <div className="nav-page" hidden={!home}>
       <header className="page-heading head"><div><p>Linekin / 主菜单</p><h1>连接</h1></div><button className="tool" aria-label="刷新连接状态" onClick={() => setRefreshKey(key => key + 1)}>{icon("refresh")}</button></header>
+      {!manualInterface && link === null && interfaces.length > 1 && <p className="notice" role="status">检测到多个 USB 接口，无法确定对端所在链路。<button className="act" onClick={() => setPage("interfaces")}>选择连接接口</button></p>}
       <section className="focus pairing-panel" aria-label="设备配对"><div className="head"><h2>设备与配对</h2><span className={`status ${peer ? "online" : "offline"}`}>{peer ? "可信设备" : "自动发现"}</span></div><PairingForm key={`${interfaceName}:${linkLocalV6(addresses) ?? "offline"}`} addresses={addresses} interfaceName={interfaceName} peer={peer} setPeer={setPeer} /></section>
     </div><footer className="foot"><span>Linekin · USB 设备连接</span><span>{device ? `版本 ${device.version}` : ""}</span></footer></section></main></>;
 }
