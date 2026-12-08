@@ -8,7 +8,7 @@ jobs:
       fail-fast: false
       matrix:
         # Re-enable windows-latest when the Windows backend is ready for testing.
-        os: [ubuntu-24.04, macos-latest]
+        os: [ubuntu-22.04, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -22,7 +22,22 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libusb-1.0-0-dev
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @linekin/desktop tauri build --debug --no-bundle -- --locked
+      - if: runner.os == 'macOS'
+        run: pnpm --filter @linekin/desktop tauri build --debug --no-bundle -- --locked
+      - if: runner.os == 'Linux'
+        run: |
+          pnpm --filter @linekin/desktop tauri build --debug --bundles deb -- --locked
+          deb=(target/debug/bundle/deb/*.deb)
+          scripts/debian/check-package "${deb[@]}"
+          package=$(dpkg-deb -f "${deb[0]}" Package)
+          sudo apt-get install -y "./${deb[0]}"
+          systemctl is-enabled linekin-ncm.service
+          systemctl is-active linekin-ncm.service
+          sudo apt-get install --reinstall -y "./${deb[0]}"
+          sudo apt-get purge -y "$package"
+          test ! -e /usr/libexec/linekin-ncm
+          test ! -e /lib/udev/rules.d/70-linekin-ncm.rules
+          test ! -e /etc/systemd/system/multi-user.target.wants/linekin-ncm.service
       - run: cargo test --workspace --locked

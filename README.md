@@ -37,7 +37,7 @@ macOS 与 Ubuntu 已在 USB CDC-NCM 链路上验证自动发现、配对和已�
 
 Ubuntu 用户请从已登录的图形桌面启动应用，以便 NetworkManager 使用该桌面会话的授权。地址、连通性与权限排查见[直连链路检查](docs/direct-link-check.md)。
 
-如果 Ubuntu 能枚举 Apple `05ac:1905`，但内核没有生成 USB 网卡，可以使用[Linux 用户态 CDC-NCM 后端](packaging/linux-ncm/README.md)。该后端用 libusb 和 TAP 工作，不需要临时内核模块；已有原生驱动绑定时不会接管。若两张 TAP 同时出现，可在桌面设置中选择接口。原生链路与用户态链路的验证结果请分开看，见[用户态后端双机验收记录](docs/linux-ncm-acceptance.md)。
+Linux `.deb` 版对新接入的 Apple `05ac:1905` 默认使用 [Linekin 用户态 CDC-NCM 后端](packaging/linux-ncm/README.md)，无需临时内核模块。安装前已建立的原生连接不会被立即拆除；要切换，请先停止共享，再拔插 USB。若同时出现两张可用 TAP，请在桌面端选择连接接口。其他 USB 设备不受此策略影响，原生 `cdc_ncm` 保留为回退。之前的[双机验收记录](docs/linux-ncm-acceptance.md)验证了用户态数据通路，不等同于新版安装流程的真机验收。
 
 ## 从源码运行
 

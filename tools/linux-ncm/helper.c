@@ -1,4 +1,6 @@
 #include "ncm.h"
+#include "handoff.h"
+#include <poll.h>
 #include <libusb.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -91,10 +93,7 @@ static void LIBUSB_CALL sent(struct libusb_transfer *t)
 static int start_port(struct port *s)
 {
     uint8_t mac[6];
-    if (get_mac(s,mac) || libusb_claim_interface(s->h,s->ctrl)) return -1;
-    s->claimed_ctrl=1;
-    if (libusb_claim_interface(s->h,s->data)) return -1;
-    s->claimed_data=1;
+    if (get_mac(s,mac)) return -1;
     if (libusb_set_interface_alt_setting(s->h,s->data,0) ||
         ncm_negotiate(class_request,s,s->f.caps,&s->limits) ||
         libusb_set_interface_alt_setting(s->h,s->data,s->alt)) return -1;
@@ -136,39 +135,73 @@ static void pump(struct port *s)
     s->tx->length=len;
     if (libusb_submit_transfer(s->tx)) s->dead=1; else s->tx_pending=1;
 }
-/* A single physical composite device owns both fixed names. Reject partial
- * mappings and give any kernel-owned function priority across the pair. */
-static void session(libusb_device *dev)
+/* Preflight both functions before taking either. For an arrival, claim on the
+ * wrapped usbfs fd so IF_DRIVER and libusb share the same kernel ownership. */
+static void session(libusb_device_handle *h, int fd, int client, const struct arrival *event)
 {
-    struct port p[2]={{.tap=-1},{.tap=-1}};
+    libusb_device *dev=libusb_get_device(h);
+    struct libusb_device_descriptor desc;
+    struct port p[2]={{.tap=-1,.h=h},{.tap=-1,.h=h}};
+    int native[2]={0}, restore[2]={0};
     struct libusb_config_descriptor *cfg=NULL;
-    if (libusb_get_active_config_descriptor(dev,&cfg)) return;
-    int invalid=mapping(cfg,0,&p[0]) || mapping(cfg,2,&p[1]) || p[0].data==p[1].data;
+    if (libusb_get_device_descriptor(dev,&desc) || desc.idVendor!=0x05ac || desc.idProduct!=0x1905 ||
+        libusb_get_active_config_descriptor(dev,&cfg)) goto done;
+    unsigned config=cfg->bConfigurationValue;
+    int invalid=mapping(cfg,0,&p[0]) || mapping(cfg,2,&p[1]) || p[0].data==p[1].data ||
+        p[0].data==2 || p[1].data==0;
     libusb_free_config_descriptor(cfg);
-    if (invalid) return;
-    libusb_device_handle *h=NULL;
-    int rc=libusb_open(dev,&h);
-    if (rc) { fprintf(stderr,"open Apple NCM: %s\n",libusb_error_name(rc)); return; }
+    if (invalid) goto done;
     for (int i=0;i<2;i++) {
-        p[i].h=h;
-        if (libusb_kernel_driver_active(h,p[i].ctrl)!=0 ||
-            libusb_kernel_driver_active(h,p[i].data)!=0) goto done;
+        if (!event) {
+            if (libusb_kernel_driver_active(h,p[i].ctrl)!=0 ||
+                libusb_kernel_driver_active(h,p[i].data)!=0) goto done;
+        } else {
+            native[i]=arrival_driver(fd,p[i].ctrl);
+            if (native[i]<0 || arrival_driver(fd,p[i].data)!=native[i] ||
+                (native[i] && !arrival_idle(event,config,p[i].ctrl))) goto done;
+        }
     }
+    for (int i=0;i<2;i++) {
+        if (native[i]) {
+            if (!arrival_current(client,event) || !arrival_idle(event,config,p[i].ctrl)) goto done;
+            /* Even if the claim half fails after disconnect, reprobe on cleanup. */
+            restore[i]=1;
+            if (arrival_claim(fd,p[i].ctrl)) goto done;
+        }
+        if (libusb_claim_interface(h,p[i].ctrl)) {
+            if (native[i]) arrival_release(fd,p[i].ctrl);
+            goto done;
+        }
+        p[i].claimed_ctrl=1;
+        if (libusb_claim_interface(h,p[i].data)) goto done;
+        p[i].claimed_data=1;
+    }
+    if (client>=0) { close(client); client=-1; }
     if (start_port(&p[0]) || start_port(&p[1])) { fprintf(stderr,"NCM setup incomplete; releasing pair\n"); goto done; }
     while (!stop && !p[0].dead && !p[1].dead) {
         struct timeval wait={0,1000};
         pump(&p[0]); pump(&p[1]);
-        rc=libusb_handle_events_timeout(NULL,&wait);
+        int rc=libusb_handle_events_timeout(NULL,&wait);
         if (rc<0 && rc!=LIBUSB_ERROR_INTERRUPTED) break;
     }
 done:
-    cleanup(&p[1]); cleanup(&p[0]); libusb_close(h);
+    cleanup(&p[1]); cleanup(&p[0]);
+    for (int i=0;i<2;i++) if (restore[i] && arrival_driver(fd,p[i].ctrl)==0) {
+        int rc=libusb_attach_kernel_driver(h,p[i].ctrl);
+        fprintf(stderr,"restore kernel driver on interface %d: %s\n",p[i].ctrl,libusb_error_name(rc));
+    }
+    if (client>=0) close(client);
+    libusb_close(h);
 }
-int main(void)
+int main(int argc,char **argv)
 {
+    if (argc==2 && !strcmp(argv[1],"--arrival")) return arrival_notify();
+    if (argc!=1) return 2;
     int lock=open("/run/linekin-ncm/helper.lock",O_CREAT|O_RDWR|O_CLOEXEC|O_NOFOLLOW,0600);
     if (lock<0 || flock(lock,LOCK_EX|LOCK_NB)<0) { perror("NCM singleton lock"); return 1; }
     signal(SIGINT,terminate); signal(SIGTERM,terminate);
+    int listener=arrival_listen();
+    if (listener<0) { perror("NCM arrival socket"); return 1; }
     if (libusb_init(NULL)) return 1;
     libusb_device *previous=NULL;
     while (!stop) {
@@ -182,12 +215,26 @@ int main(void)
             }
         }
         /* Two consecutive enumerations leave a probe window for native drivers. */
-        if (match && match==previous) session(match);
+        if (match && match==previous) {
+            libusb_device_handle *h=NULL;
+            if (!libusb_open(match,&h)) session(h,-1,-1,NULL);
+        }
         if (match) libusb_ref_device(match);
         if (previous) libusb_unref_device(previous);
         previous=match;
         if (list) libusb_free_device_list(list,1);
-        if (!stop) nanosleep(&(struct timespec){1,0},NULL);
+        struct pollfd notify={.fd=listener,.events=POLLIN};
+        if (!stop && poll(&notify,1,1000)>0) {
+            struct arrival event;
+            int client=arrival_accept(listener,&event);
+            if (client>=0) {
+                int fd=arrival_open(&event);
+                libusb_device_handle *h=NULL;
+                if (fd>=0 && !libusb_wrap_sys_device(NULL,fd,&h)) session(h,fd,client,&event);
+                else close(client);
+                if (fd>=0) close(fd);
+            }
+        }
     }
     if (previous) libusb_unref_device(previous);
     libusb_exit(NULL); close(lock); return 0;

@@ -13,9 +13,16 @@ case $(uname -s) in
     ;;
   Linux)
     printf '\nThunderbolt / USB4 devices\n'
-    for device in /sys/bus/thunderbolt/devices/*; do
-      if [ -e "$device" ]; then printf '%s\n' "${device##*/}"; fi
-    done
+    if [ -d /sys/bus/thunderbolt/devices ]; then
+      set -- /sys/bus/thunderbolt/devices/*
+      if [ -e "$1" ]; then
+        for device do printf '%s\n' "${device##*/}"; done
+      else
+        printf 'No devices exposed by the kernel.\n'
+      fi
+    else
+      printf 'Thunderbolt device directory is unavailable. Check platform support and driver state.\n'
+    fi
     printf '\nInterface addresses and link status\n'
     ip -brief address || exit 1
     if command -v nmcli >/dev/null 2>&1; then

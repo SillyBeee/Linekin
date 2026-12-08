@@ -1,1 +1,4 @@
 SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05ac", ATTR{idProduct}=="1905", GROUP="linekin-ncm", MODE="0660"
+# Keep the physical parent event open briefly so its net-device children have
+# not yet been published by udev. Synthetic adds (e.g. udevadm trigger) skip it.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{SYNTH_UUID}=="", ATTR{idVendor}=="05ac", ATTR{idProduct}=="1905", RUN+="/usr/libexec/linekin-ncm --arrival"

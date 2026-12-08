@@ -107,6 +107,27 @@ function App() {
   function chooseInterface(name: string) { setManualInterface(name); setInterfaceInput(name); setLink(undefined); setLinkFailed(false); setResetMessage(""); setPeer(undefined); setRefreshKey((key) => key + 1); }
   async function restoreNetwork() { setResetting(true); setResetMessage(""); try { await invoke("linux_network_mode", { interface: interfaceName, mode: "restore" }); setResetMessage("已请求恢复 Linekin 管理前的 USB 网络配置。"); } catch (reason) { setResetMessage(`恢复原配置失败：${String(reason)}`); } finally { setResetting(false); } }
   const addresses = !linkFailed && link?.active && link.interface === interfaceName ? link.addresses : [];
+  const [baselineError, setBaselineError] = useState("");
+  const baselineQueue = useRef<Promise<void>>(Promise.resolve());
+  const selectedTap = link?.userspaceTap && link.interface === interfaceName ? link : null;
+  const tapIndex = selectedTap?.tapIndex ?? null;
+  const tapName = selectedTap?.interface ?? null;
+  const tapReady = Boolean(selectedTap && linkLocalV6(selectedTap.addresses));
+  const selectionPending = link === undefined || linkFailed || Boolean(tapName && !tapReady);
+  useEffect(() => {
+    if (selectionPending) return;
+    let current = true;
+    baselineQueue.current = baselineQueue.current.then(async () => {
+      if (!current) return;
+      try {
+        await invoke("linux_tap_baseline", { interface: tapName, index: tapIndex });
+        if (current) setBaselineError("");
+      } catch (error) {
+        if (current) setBaselineError(`直连 IPv4 自动配置失败：${String(error)}`);
+      }
+    });
+    return () => { current = false; };
+  }, [tapName, tapIndex, selectionPending, refreshKey]);
   const home = page === "home";
   const inSettings = ["settings", "interfaces", "diagnostics"].includes(page);
   const [diagnostics, setDiagnostics] = useState<SharingStatus>();
@@ -156,6 +177,7 @@ function App() {
       <button className="prefs" aria-label="设置" aria-current={inSettings ? "page" : undefined} title="设置" onClick={() => setPage("settings")}>{icon("settings")}<span>设置</span></button>
     </aside>
     <section className="workspace" ref={workspace}>
+      {trayWarning && <div className="notice" role="alert">{trayWarning} <button type="button" onClick={() => setTrayWarning("")}>知道了</button></div>}
       {page === "peer" && <div className="nav-page"><SystemDetails peerData={peer?.details ?? null} /></div>}
       {page === "device" && <div className="nav-page"><SystemDetails /></div>}
       <div className="nav-page" hidden={page !== "settings"}>
@@ -164,6 +186,12 @@ function App() {
           <button onClick={() => setPage("interfaces")}><span><b>连接与接口</b><small>选择 USB 网卡与连接方式</small></span><span aria-hidden="true">›</span></button>
           <button onClick={() => setPage("diagnostics")}><span><b>连接诊断</b><small>查看链路、设备地址与共享状态</small></span><span aria-hidden="true">›</span></button>
         </div>
+        {(device?.os === "linux" || device?.os === "macos") && <div className="tray-preference">
+          <label><span><b>关闭窗口时隐藏到后台</b><small>关闭窗口后 Linekin 继续运行，可从{device?.os === "macos" ? "顶部菜单栏" : "系统托盘"}恢复或退出。</small></span>
+            <input type="checkbox" checked={closeToTray} disabled={closeToTraySaving} onChange={(event) => void updateCloseToTray(event.target.checked)} />
+          </label>
+          {closeToTrayError && <p className="notice" role="alert">托盘设置保存失败：{closeToTrayError}</p>}
+        </div>}
       </div>
       {page === "diagnostics" && <div className="nav-page">
         <button className="act" onClick={() => setPage("settings")}>‹ 返回设置</button>
@@ -177,21 +205,15 @@ function App() {
           <dt>对端 IPv4</dt><dd>{diagnostics?.connected ? diagnostics.peerProfile?.details.usbIpv4 || "暂无地址" : "—"}</dd>
           <dt>安全连接</dt><dd>{diagnosticError ? "读取失败" : !diagnostics ? "读取中…" : diagnostics.connected ? "已建立" : "未建立"}</dd>
           <dt>供网状态</dt><dd>{!diagnostics?.connected ? "—" : {direct: "仅 USB 直连", localShares: "本机供网", peerShares: "对端供网"}[diagnostics.mode]}</dd>
-      {trayWarning && <div className="notice" role="alert">{trayWarning} <button type="button" onClick={() => setTrayWarning("")}>知道了</button></div>}
         </dl>
-        {[interfaceError, diagnosticError, diagnostics?.lastError, diagnostics?.rollbackError].filter(Boolean).map((error, index) => <p key={index} className="notice" role="status">{error}</p>)}
+        {baselineError && <button className="act" type="button" onClick={() => { setBaselineError(""); setRefreshKey(key => key + 1); }}>重试直连 IPv4 配置</button>}
+        {[baselineError, interfaceError, diagnosticError, diagnostics?.lastError, diagnostics?.rollbackError].filter(Boolean).map((error, index) => <p key={index} className="notice" role="status">{error}</p>)}
       </div>}
       <div className="nav-page" hidden={page !== "interfaces"}>
         <button className="act" onClick={() => setPage("settings")}>‹ 返回设置</button>
         <header className="page-heading"><h1>连接与接口</h1></header>
         <section id="usb-settings" className="focus usb-settings" aria-label="USB 接口设置"><div className="head"><div><h2>USB 网络接口</h2><p className="context">自动发现或手动指定连接对端的接口。</p></div><span className={`status ${link?.active ? "online" : "offline"}`}>{linkFailed ? "读取失败" : link?.active ? "已连接" : "等待连接"}</span></div>
       {linkFailed ? <p className="notice" role="alert">无法读取 USB 接口：{interfaceError}</p> : link === null ? <p>{manualInterface ? "未找到选定的 USB 接口。" : interfaces.length > 1 ? "检测到多个 USB 接口，请选择用于连接对端的接口。" : "等待 USB 网卡，请检查直连线和驱动。"}</p> : link ? <p className="context">{link.interface} · {link.active === null ? "状态未知" : link.active ? "链路已激活" : "链路未激活"} {link.active && link.addresses.length ? `· ${link.addresses.join(" · ")}` : ""}</p> : <p>正在读取接口状态…</p>}
-        {(device?.os === "linux" || device?.os === "macos") && <div className="tray-preference">
-          <label><span><b>关闭窗口时隐藏到后台</b><small>关闭窗口后 Linekin 继续运行，可从{device?.os === "macos" ? "顶部菜单栏" : "系统托盘"}恢复或退出。</small></span>
-            <input type="checkbox" checked={closeToTray} disabled={closeToTraySaving} onChange={(event) => void updateCloseToTray(event.target.checked)} />
-          </label>
-          {closeToTrayError && <p className="notice" role="alert">托盘设置保存失败：{closeToTrayError}</p>}
-        </div>}
       <form className="usb-form" onSubmit={(event) => { event.preventDefault(); const name = interfaceInput.trim(); if (!resetting && name) chooseInterface(name); }}><label>网络接口 <input value={interfaceInput} onChange={(event) => setInterfaceInput(event.target.value)} disabled={resetting} placeholder="自动检测" /></label><button className="act" type="button" disabled={resetting} onClick={() => chooseInterface("")}>自动查找</button><button className="act" type="submit" disabled={resetting || !interfaceInput.trim()}>应用</button></form>
       {interfaces.length > 0 && <div className="choices" aria-label="可用 USB 网卡">{interfaces.map((name) => <button className="act" key={name} type="button" disabled={resetting} onClick={() => chooseInterface(name)}>{name}</button>)}</div>}{device?.os === "linux" && <button className="act" type="button" disabled={resetting || !link || linkFailed} onClick={() => void restoreNetwork()}>恢复原配置</button>}{resetMessage && <p role="status" className="notice">{resetMessage}</p>}
     </section>

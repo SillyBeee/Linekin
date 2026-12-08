@@ -1,6 +1,23 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeBundleCommand": "make -B -C ../../tools/linux-ncm linekin-ncm"
+  },
   "bundle": {
-    "icon": ["icons/linux-icon.png"]
+    "icon": ["icons/linux-icon.png"],
+    "targets": ["deb"],
+    "linux": {
+      "deb": {
+        "depends": ["libusb-1.0-0", "adduser", "init-system-helpers", "systemd", "udev", "iproute2", "network-manager"],
+        "files": {
+          "/usr/libexec/linekin-ncm": "../../../tools/linux-ncm/linekin-ncm",
+          "/lib/systemd/system/linekin-ncm.service": "../../../packaging/linux-ncm/linekin-ncm.service",
+          "/lib/udev/rules.d/70-linekin-ncm.rules": "../../../packaging/linux-ncm/70-linekin-ncm.rules"
+        },
+        "postInstallScript": "../../../scripts/debian/postinst",
+        "preRemoveScript": "../../../scripts/debian/prerm",
+        "postRemoveScript": "../../../scripts/debian/postrm"
+      }
+    }
   }
 }

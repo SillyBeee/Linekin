@@ -224,6 +224,8 @@ fn local_hostname() -> Option<String> {
 struct UsbLink {
     #[serde(rename = "userspaceTap")]
     userspace_tap: bool,
+    #[serde(rename = "tapIndex")]
+    tap_index: Option<u32>,
     #[serde(rename = "nmManaged")]
     nm_managed: Option<bool>,
     interface: String,
@@ -235,6 +237,7 @@ struct UsbLink {
 fn parse_usb_link(interface: &str, output: &str) -> UsbLink {
     let mut link = UsbLink {
         userspace_tap: false,
+        tap_index: None,
         nm_managed: None,
         interface: interface.to_owned(),
         active: None,
@@ -360,6 +363,7 @@ async fn usb_link(interface: String) -> Result<Option<UsbLink>, String> {
                 .find(|candidate| candidate.name == interface)
                 .map(|candidate| UsbLink {
                     userspace_tap: candidate.userspace_tap,
+                    tap_index: candidate.tap_index,
                     nm_managed: candidate.nm_managed,
                     interface: candidate.name,
                     active: match candidate.operstate.as_str() {
@@ -431,6 +435,7 @@ async fn reset_usb_dhcp(app: tauri::AppHandle, interface: String) -> Result<(), 
 struct NetworkControl(std::sync::Mutex<NetworkOwners>, std::sync::atomic::AtomicU8);
 #[derive(Default)]
 struct NetworkOwners {
+    baseline: platform_net::TapBaseline,
     manual: Option<platform_net::NetworkSession>,
     sharing: Option<ManagedSharing>,
 }
@@ -650,6 +655,46 @@ async fn sharing_cancel(app: tauri::AppHandle, id: String) -> Result<(), String>
             return Err("共享请求编号已过期".into());
         }
         managed.handle.cancel(request_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn linux_tap_baseline(
+    app: tauri::AppHandle,
+    interface: Option<String>,
+    index: Option<u32>,
+) -> Result<(), String> {
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let control = app.state::<NetworkControl>();
+        let mut owners = control.owners()?;
+        if let (Some(name), Some(i)) = (&interface, index) {
+            if owners.baseline.matches(name, i) {
+                return Ok(());
+            }
+        }
+        if owners.manual.is_some() {
+            return Err("请先恢复手动网络配置".into());
+        }
+        if let Some(sharing) = &owners.sharing {
+            let status = sharing.handle.status().map_err(|e| e.to_string())?;
+            if status.mode != sharing_session::SessionMode::Direct
+                || status.request.is_some()
+                || status.restoring
+                || status.rollback_error.is_some()
+            {
+                return Err("请先停止共享，再切换直连接口".into());
+            }
+        }
+        let nm = platform_net::LinuxNetworkManager::new();
+        match (interface, index) {
+            (Some(name), Some(i)) => owners.baseline.select(&nm, &name, i),
+            (None, None) => owners.baseline.clear(&nm),
+            _ => return Err("无效 TAP 接口代号".into()),
+        }
+        .map_err(|error| error.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1077,12 +1122,35 @@ fn main() {
     tauri::Builder::default()
         .manage(NetworkControl::default())
         .manage(PairingControl::default())
+        .manage(CloseToTrayPreference(std::sync::atomic::AtomicBool::new(true)))
+        .on_window_event(|window, event| {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            handle_desktop_window_event(window, event);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let _ = (window, event);
+        })
+        .setup(|_app| {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                use tauri::Manager;
+                let enabled = load_close_to_tray(&_app.handle());
+                _app.state::<CloseToTrayPreference>()
+                    .0
+                    .store(enabled, std::sync::atomic::Ordering::SeqCst);
+                match setup_desktop_tray(_app) {
+                    Ok(()) => { _app.manage(tray_runtime::TraySession::new()); }
+                    Err(error) => eprintln!("Linekin tray unavailable; using normal window close: {error}"),
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             device_status,
             system_details,
             usb_link,
             reset_usb_dhcp,
             linux_network_mode,
+            linux_tap_baseline,
             pairing_pin,
             pair_peer,
             sharing_status,
@@ -1091,6 +1159,8 @@ fn main() {
             sharing_cancel,
             auto_pair::approve_pairing,
             pairing_sas_displayed,
+            close_to_tray_enabled,
+            set_close_to_tray_enabled,
             open_mac_sharing,
             linux_usb_interfaces,
             usb_interfaces,
@@ -1122,29 +1192,11 @@ fn main() {
                         if let Some(session) = owners.manual.as_mut() {
                             session.rollback().map_err(|e| e.to_string())?;
                             owners.manual = None;
-        .manage(CloseToTrayPreference(std::sync::atomic::AtomicBool::new(true)))
-        .on_window_event(|window, event| {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            handle_desktop_window_event(window, event);
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            let _ = (window, event);
-        })
-        .setup(|_app| {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
-                use tauri::Manager;
-                let enabled = load_close_to_tray(&_app.handle());
-                _app.state::<CloseToTrayPreference>()
-                    .0
-                    .store(enabled, std::sync::atomic::Ordering::SeqCst);
-                match setup_desktop_tray(_app) {
-                    Ok(()) => { _app.manage(tray_runtime::TraySession::new()); }
-                    Err(error) => eprintln!("Linekin tray unavailable; using normal window close: {error}"),
-                }
-            }
-            Ok(())
-        })
                         }
+                        owners
+                            .baseline
+                            .clear(&platform_net::LinuxNetworkManager::new())
+                            .map_err(|e| e.to_string())?;
                         Ok(())
                     })();
                     match restored {
@@ -1159,7 +1211,5 @@ fn main() {
                     }
                 });
             }
-            close_to_tray_enabled,
-            set_close_to_tray_enabled,
         });
 }

@@ -2,6 +2,9 @@
 
 use std::{fmt, fs, io, path::PathBuf, process::Command};
 
+mod tap_baseline;
+pub use tap_baseline::TapBaseline;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkMode {
     Direct,
@@ -12,7 +15,7 @@ pub enum NetworkMode {
 impl NetworkMode {
     fn settings(self) -> [&'static str; 10] {
         let (method, never_default, may_fail, metric, dns_priority) = match self {
-            Self::Direct => ("link-local", "yes", "yes", "-1", "0"),
+            Self::Direct => ("link-local", "yes", "no", "-1", "0"),
             Self::Share => ("shared", "yes", "no", "-1", "0"),
             Self::Receive => ("auto", "no", "no", "20000", "20000"),
         };
@@ -35,6 +38,7 @@ impl NetworkMode {
 pub struct NetworkInterface {
     pub name: String,
     pub userspace_tap: bool,
+    pub tap_index: Option<u32>,
     pub nm_managed: Option<bool>,
     pub operstate: String,
     /// IPv4 and IPv6 addresses with CIDR prefixes, as reported by the kernel.
@@ -135,6 +139,10 @@ impl LinuxNetworkManager {
             interfaces.push(NetworkInterface {
                 name,
                 userspace_tap: matches!(device, Device::Tap(_)),
+                tap_index: match device {
+                    Device::Tap(index) => Some(index),
+                    _ => None,
+                },
                 nm_managed,
                 operstate: operstate.trim().to_owned(),
                 addresses,
@@ -168,6 +176,15 @@ impl LinuxNetworkManager {
             NetworkError::Unavailable(format!("{interface} has no unique link-local IPv6 address"))
         })?;
         let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+        // Profiles placed above an externally managed IPv6 baseline must retain
+        // its policy when sharing starts. Unrelated TAP profiles keep their
+        // explicit IPv6 settings just like native interfaces.
+        let external_ipv6 = if let (Device::Tap(_), Some(uuid)) = (&device, &original) {
+            (self.run)(&["-g", "ipv6.method", "connection", "show", "uuid", uuid])?.trim()
+                == "ignore"
+        } else {
+            false
+        };
         let tap_eui64 = matches!(device, Device::Tap(_))
             && fs::read_to_string(
                 PathBuf::from("/sys/class/net")
@@ -177,6 +194,7 @@ impl LinuxNetworkManager {
             .is_ok_and(|mac| eui64_matches(&mac, &link_local));
         Ok(NetworkSession {
             tap_eui64,
+            external_ipv6,
             manager: *self,
             interface: interface.to_owned(),
             device,
@@ -220,6 +238,7 @@ pub struct NetworkSession {
     interface: String,
     device: Device,
     tap_eui64: bool,
+    external_ipv6: bool,
     original: Option<String>,
     link_local: String,
     name: String,
@@ -237,8 +256,11 @@ impl NetworkSession {
         self.mode
     }
 
-    fn ipv6_settings(&self) -> [&str; 6] {
-        [
+    fn ipv6_settings(&self) -> Vec<&str> {
+        if self.external_ipv6 {
+            return vec!["ipv6.method", "ignore"];
+        }
+        vec![
             "ipv6.method",
             "manual",
             "ipv6.addresses",
@@ -308,7 +330,7 @@ impl NetworkSession {
             ];
             if matches!(self.device, Device::Tap(_)) {
                 args.extend_from_slice(&["tun.mode", "tap", "tun.pi", "no"]);
-                if self.tap_eui64 {
+                if self.tap_eui64 && !self.external_ipv6 {
                     args.extend_from_slice(&["ipv6.addr-gen-mode", "eui64"]);
                 }
             }
@@ -623,6 +645,7 @@ mod tests {
             interface: IFACE.into(),
             device: device(IFACE).unwrap(),
             tap_eui64: false,
+            external_ipv6: false,
             original: Some(OLD.into()),
             link_local: "fe80::1234:5678:9abc:def0/64".into(),
             name: format!("linekin-{OWN}"),
@@ -680,6 +703,22 @@ mod tests {
 
     fn assert_complete() {
         RESPONSES.with_borrow(|responses| assert!(responses.is_empty()));
+    }
+
+    #[test]
+    fn baseline_and_sharing_leave_external_ipv6_in_kernel() {
+        let mut session = session();
+        session.device = Device::Tap(17);
+        session.external_ipv6 = true;
+        assert_eq!(session.ipv6_settings(), ["ipv6.method", "ignore"]);
+        for mode in [
+            NetworkMode::Direct,
+            NetworkMode::Share,
+            NetworkMode::Receive,
+        ] {
+            session.mode = Some(mode);
+            assert_eq!(session.ipv6_settings(), ["ipv6.method", "ignore"]);
+        }
     }
 
     #[test]

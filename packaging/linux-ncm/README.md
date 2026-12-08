@@ -1,6 +1,10 @@
 # Ubuntu 22.04 安装用户态后端
 
-仅当原生驱动不能提供 Linekin USB 网卡时使用。先停止共享并记录接口、驱动与路由；保留原生包和旧内核。不要 blacklist、unbind 或卸载 cdc_ncm。桌面 App 仍以登录用户运行，后端是独立的前台程序，由 systemd 管理。
+### GNOME 图标与系统托盘
+
+Deb 包安装 `linekin-desktop` 的 256×256 图标到 `hicolor`，与启动器图标名称匹配，以便 GNOME dock 显示 Linekin logo。托盘支持 Linux 关闭窗口隐藏：设置中默认开启「关闭窗口时隐藏到后台」，设置保存在用户配置目录的 `preferences.json`。右键菜单提供显示窗口、隐藏窗口、打开连接页面和退出应用；点击托盘图标仅显示窗口。退出菜单继续经过现有网络恢复流程，关闭窗口隐藏不会终止配对或共享。
+
+安装并启动服务后，下一次物理插入 Apple `05ac:1905` 时，Linux 默认使用 Linekin 用户态 CDC-NCM。安装前已经工作的原生网卡可继续使用。服务仅在 udev 正在处理目标设备首次 add、且两组原生网卡尚未发布或激活时交接。设备同时匹配多台、交接窗口已过、服务停用时保留内核选择。桌面以登录用户运行。
 
 在仓库根执行：
 
@@ -8,7 +12,7 @@
 sudo apt install build-essential pkg-config libusb-1.0-0-dev
 make -C tools/linux-ncm
 getent passwd linekin-ncm || sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin linekin-ncm
-sudo install -D -o root -g root -m 0755 tools/linux-ncm/linekin-ncm /usr/local/libexec/linekin-ncm
+sudo install -D -o root -g root -m 0755 tools/linux-ncm/linekin-ncm /usr/libexec/linekin-ncm
 sudo install -m 0644 packaging/linux-ncm/70-linekin-ncm.rules /etc/udev/rules.d/
 sudo install -m 0644 packaging/linux-ncm/linekin-ncm.service /etc/systemd/system/
 sudo udevadm control --reload-rules
@@ -20,10 +24,12 @@ sudo systemctl enable --now linekin-ncm.service
 
 `systemctl status linekin-ncm` 与 `journalctl -u linekin-ncm -b` 检查后端；`ip -d link`、`ip -6 addr` 检查接口和链路本地地址。服务运行不等于已配对。已绑定原生驱动时，不要为强制出现 TAP 而手动拆驱动。
 
-### 能配对，但不能共享 IPv4？
+### 仅直连 IPv4 与共享
 
-Ubuntu 22.04 上，`nmcli device status` 可能把 TAP 显示为 `tun  unmanaged`，即使 `ip -6 addr` 已显示它的链路本地地址。**仅直连、发现和配对不需要 NetworkManager 接管**。不要为修复这个提示而启用全局网卡管理，也不要在正在配对或共享时切换 profile。
+在 Ubuntu 登录的 GNOME 桌面中打开 Linekin。如果 `lk-ncm0` 和 `lk-ncm2` 同时可用，在「连接与接口」中选择通向对端的接口。只有一个可用 TAP 时，桌面自动选中。保留两端的 IPv6 链路本地地址以供发现和配对。
 
-共享依赖 NetworkManager。真机上，针对一张选定 TAP 激活临时 `type tun`、`tun.mode tap`、`tun.pi no` 的 profile 后，IPv6 仍能互通。对于其原地址按 MAC EUI-64 生成的 TAP，需保留 `ipv6.addr-gen-mode eui64`，避免额外地址干扰接口选择。profile 激活和 ping 成功不能代替 DHCP、DNS、HTTPS 以及取消后的恢复验证，参见[双机验收记录](../../docs/linux-ncm-acceptance.md)。
+对尚无活动连接配置和 IPv4 地址的选定 TAP，App 会请求 NetworkManager 管理此接口，创建只驻留内存的 `type tun`、`tun.mode tap`、`tun.pi no` 配置。NetworkManager 用 `ipv4.method link-local` 选择 `169.254.x.x/16` 并进行地址冲突检测。配置仅添加直连路由，IPv4 使用 `never-default`，IPv6 使用 `ignore` 继承内核已有地址，DNS 沿用现有网络。登录用户需要 NetworkManager 的 `network-control` 和 `settings.modify.system` 权限，可用 `nmcli general permissions` 检查。应用的诊断页显示配置错误。
 
-回退：先在 App 停止共享并确认恢复，再 `sudo systemctl disable --now linekin-ncm.service`。为撤销 USB 授权，移除上面安装的专用 udev 规则、重新加载 udev 规则并重新插线；如需卸载，移除上述专用服务文件和二进制，再 `sudo systemctl daemon-reload`。不修改或清空其他连接、路由、NetworkManager 配置或系统驱动。
+检查 `ip -4 addr show dev lk-ncm0`、`ip -6 addr show dev lk-ncm0` 和 `ip -4 route show default`，将接口名换成实际选择。现有活动连接或管理员配置的 IPv4 优先。供网使用独立的临时 profile，结束后按 UUID 恢复直连基线。切换所选 TAP 或正常退出时，App 删除自己的基线 profile，按原状态恢复 NM 托管。接口重新创建时按新的 ifindex 处理。Jammy 在删除活动连接时会清空接口地址，所以 App 先用相同 UUID 恢复成仅原 EUI-64 链路本地地址的配置，交还 TAP 后再删除临时 UUID。真机交还后，该 TAP 的内核 `addr_gen_mode` 为 `1`，原 IPv6 地址保留且可通信，IPv4LL 地址及其路由随配置清理。
+
+回退时，先在 App 停止共享并确认网络恢复，再运行 `sudo systemctl disable --now linekin-ncm.service`。正常停止会先释放 TAP 和 USB，再对本次接管的原生控制接口请求内核重探测。用 `lsusb -t`、`ip -br link` 确认原生驱动和接口。如果内核本身缺少适配驱动，它会恢复到插入前的无网卡状态。服务被强杀或机器断电时，禁用服务后重新插线可重新触发内核匹配。卸载手动安装的版本时，移除专用 udev 规则、单元和二进制，执行 `sudo udevadm control --reload-rules` 与 `sudo systemctl daemon-reload`，重新插线撤销设备节点授权。

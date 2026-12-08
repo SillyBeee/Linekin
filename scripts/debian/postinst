@@ -1,0 +1,52 @@
+#!/bin/sh
+set -eu
+
+case "$1" in configure|abort-upgrade|abort-remove|abort-deconfigure) ;; *) exit 0 ;; esac
+
+if ! getent passwd linekin-ncm >/dev/null; then
+    adduser --system --group --no-create-home --home /nonexistent --shell /usr/sbin/nologin linekin-ncm
+fi
+# A service identity controls USB access. Reject a colliding interactive account.
+getent passwd linekin-ncm | awk -F: '$3 != 0 && ($7 == "/usr/sbin/nologin" || $7 == "/bin/false") {ok=1} END {exit !ok}'
+[ "$(id -gn linekin-ncm)" = linekin-ncm ]
+
+unit=linekin-ncm.service
+# The former manual installer put vendor files in /etc, which shadows /lib.
+# Move only those exact shipped files. Keep a recoverable copy for the admin.
+migrate_vendor_file() {
+    path=$1
+    digest=$2
+    [ -f "$path" ] && [ ! -L "$path" ] || return 1
+    [ "$(sha256sum "$path" | cut -d ' ' -f1)" = "$digest" ] || return 1
+    if [ -e "$path.linekin-pre-deb" ] || [ -L "$path.linekin-pre-deb" ]; then
+        echo "Keeping $path: migration backup already exists" >&2
+        return 1
+    fi
+    mv -- "$path" "$path.linekin-pre-deb" || exit 1
+}
+migrated_unit=no
+if migrate_vendor_file /etc/systemd/system/linekin-ncm.service 74a9396a4fc9a7de9fcdfee37a5f8aef8a55b94f2d519d191ad68b49e6bf04e9; then
+    migrated_unit=yes
+    wants=/etc/systemd/system/multi-user.target.wants/linekin-ncm.service
+    if [ -L "$wants" ] && [ "$(readlink -m "$wants")" = /etc/systemd/system/linekin-ncm.service ]; then
+        ln -sfn /lib/systemd/system/linekin-ncm.service "$wants"
+    fi
+fi
+migrate_vendor_file /etc/udev/rules.d/70-linekin-ncm.rules 507f597e1a5ffbb8aa7749a221c576cda963dd5cd219273d8953efd90e3caff9 || :
+deb-systemd-helper unmask "$unit" >/dev/null
+if deb-systemd-helper --quiet was-enabled "$unit"; then
+    deb-systemd-helper enable "$unit" >/dev/null
+else
+    deb-systemd-helper update-state "$unit"
+fi
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    if [ -S /run/udev/control ]; then udevadm control --reload-rules; fi
+    if systemctl is-enabled --quiet "$unit"; then
+        action=start
+        if { [ -n "${2:-}" ] || [ "$migrated_unit" = yes ]; } && [ ! -e /sys/class/net/lk-ncm0 ] && [ ! -e /sys/class/net/lk-ncm2 ]; then
+            action=restart
+        fi
+        deb-systemd-invoke "$action" "$unit"
+    fi
+fi

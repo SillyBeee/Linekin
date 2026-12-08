@@ -1,4 +1,4 @@
-# Linux CDC-NCM fallback
+# Linux 用户态 CDC-NCM
 
 `linekin-ncm` 是独立的前台进程，面向 Apple `05ac:1905` 双 CDC-NCM 功能。它从活动配置的 Union 描述符查找每个控制接口的数据接口，再从备用设置读取 bulk IN/OUT。控制接口 0、2 分别对应 `lk-ncm0`、`lk-ncm2`，各自使用 Ethernet 功能描述符给出的 MAC，两张 TAP 的 ifalias 都是 `linekin:cdc-ncm:05ac:1905`。控制接口可以没有 interrupt 端点。
 
@@ -15,7 +15,9 @@ make test
 
 ## 运行与退出
 
-按 [Linux 部署说明](../../packaging/linux-ncm/README.md) 配置服务用户、udev 设备权限和 systemd。服务需要读写目标 USB 设备和 `/dev/net/tun`，使用 `CAP_NET_ADMIN` 建立 TAP；运行目录 `/run/linekin-ncm` 由服务用户独占。启动后先取得 `helper.lock` 排他锁，再每秒枚举一次设备。设备连续两次出现才开始探测。任一目标控制或数据接口已有内核驱动时整机让给原生驱动。如果初次枚举出现多台匹配设备，等待目标唯一。接口竞争由 libusb claim 和 `IFF_TUN_EXCL` 最终裁决。
+服务锁定 `/run/linekin-ncm/helper.lock` 后监听专用 Unix socket。物理插入 `05ac:1905` 时，udev 的 `--arrival` 分支通知服务，并最多等待两秒让服务完成接口交接。服务验证通知方 UID、截止时间、USB 拓扑、VID/PID 和两个 CDC Union。如果网卡已由 udev 发布、已 UP、驱动不是 `cdc_ncm` 或出现多台候选设备，服务保留原生链路。通过检查时，usbfs 在同一设备句柄上按驱动名执行 `USBDEVFS_DISCONNECT_CLAIM`。随后以 libusb 和两个排他 TAP 建立连接。内核没有适配驱动时，普通枚举也可启动用户态链路。安装时已插入或已经发布的原生网卡会继续工作，下次物理插入再应用默认策略。
+
+正常退出和建立失败时，服务先关闭 TAP、释放两个功能，再请求重探测本次接管的原生控制接口。物理移除后，内核会在下次枚举时重新匹配驱动。Linux `make test` 还会验证已发布和已 UP 的网卡、合成 add、过期请求及断开通知方等分支。
 
 helper 对每个功能协商 NTB16、无 CRC 和输入块大小，根据设备能力设置最大以太网帧 1514 字节和包过滤器。发送时每块包含一帧，接收支持同块多帧及链式 NDP。USB 块上限为 32 KiB，TAP 使用标准 1500 MTU。非阻塞 TAP 在队列拥塞时允许丢包。进程只设置 TAP 的 MAC、ifalias 和 UP 标志，IP、路由和 DNS 交给系统及上层应用管理。
 

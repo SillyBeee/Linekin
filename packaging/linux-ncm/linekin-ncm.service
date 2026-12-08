@@ -1,9 +1,9 @@
 [Unit]
-Description=Linekin Apple USB CDC-NCM fallback
+Description=Linekin userspace CDC-NCM for Apple USB links
 After=systemd-udevd.service
 
 [Service]
-ExecStart=/usr/local/libexec/linekin-ncm
+ExecStart=/usr/libexec/linekin-ncm
 User=linekin-ncm
 Group=linekin-ncm
 RuntimeDirectory=linekin-ncm
