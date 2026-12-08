@@ -1,4 +1,10 @@
 import React, { createContext, useContext } from "react";
+import type { Dispatch, SetStateAction } from "react";
+
+export type ThemePreference = "system" | "light" | "dark";
+const ThemeContext = createContext<{ theme: ThemePreference; setTheme: Dispatch<SetStateAction<ThemePreference>> }>({theme:"system",setTheme:()=>{}});
+export const ThemeProvider = ThemeContext.Provider;
+export const useTheme = () => useContext(ThemeContext);
 
 export type Language = "zh" | "en";
 const LanguageContext = createContext<Language>("zh");
@@ -165,6 +171,11 @@ const en: Record<string, string> = {
   "平台": "Platform",
   "版本与应用信息": "Version and application information",
   "选择界面语言": "Choose interface language",
+  "外观主题": "Appearance theme",
+  "跟随系统、浅色或深色": "Follow system, light, or dark",
+  "跟随系统": "System",
+  "浅色": "Light",
+  "深色": "Dark",
   "登录桌面后自动启动 Linekin": "Launch Linekin automatically when you sign in",
   "开机自启设置失败：": "Failed to update launch-at-login setting: ",
   "‹ 返回设置": "‹ Back to settings",

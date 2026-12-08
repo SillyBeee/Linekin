@@ -2,7 +2,8 @@ html, body { background: transparent; }
 #root {
   position: relative;
   display: grid;
-  grid-template-rows: 32px minmax(0, 1fr);
+  --chrome-height: 32px;
+  grid-template-rows: minmax(0, 1fr);
   height: 100vh;
   box-sizing: border-box;
   overflow: hidden;
@@ -12,9 +13,13 @@ html, body { background: transparent; }
 }
 #root > .desk { height: 100%; min-height: 0; }
 .window-chrome {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 2;
+  height: var(--chrome-height);
   display: flex;
   align-items: stretch;
-  background: #f6f7f8;
+  background: transparent;
   user-select: none;
   -webkit-user-select: none;
 }

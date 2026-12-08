@@ -6,8 +6,9 @@ import "./styles.css";
 import WindowChrome from "./WindowChrome";
 import SystemDetails, { type SystemDetailsData } from "./SystemDetails";
 import SystemMark from "./SystemMark";
-import { LanguageProvider, Localize, translate, useLanguage, type Language } from "./i18n";
+import { LanguageProvider, Localize, ThemeProvider, useTheme, translate, useLanguage, type Language } from "./i18n";
 import { linkLocalV6, selectUsbLink, type UsbLink } from "./usbLink";
+import { initialTheme, resolveTheme, themeStorageKey, type ThemePreference } from "./theme";
 
 const brandLogo = new URL("../src-tauri/icons/icon.png", import.meta.url).href;
 
@@ -83,17 +84,31 @@ function PairingForm({ addresses, interfaceName, peer, setPeer }: { addresses: s
 }
 const languageStorageKey = "linekin.language";
 function App() {
-  const [language, setLanguage] = useState<Language>(() => localStorage.getItem(languageStorageKey) === "en" ? "en" : "zh");
+  const [theme, setTheme] = useState<ThemePreference>(initialTheme);
+  const [systemDark, setSystemDark] = useState(() => window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const [language, setLanguage] = useState<Language>(() => { try { return localStorage.getItem(languageStorageKey) === "en" ? "en" : "zh"; } catch { return "zh"; } });
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = resolveTheme(theme, systemDark);
+    try { localStorage.setItem(themeStorageKey, theme); } catch { /* Keep the in-memory selection. */ }
+  }, [theme, systemDark]);
+  useEffect(() => {
+    const query = window.matchMedia("(prefers-color-scheme: dark)");
+    const update = () => setSystemDark(query.matches);
+    query.addEventListener("change", update);
+    update();
+    return () => query.removeEventListener("change", update);
+  }, []);
   useEffect(() => {
     document.documentElement.lang = language === "en" ? "en" : "zh-CN";
     localStorage.setItem(languageStorageKey, language);
     void invoke("set_tray_language", { language }).catch(console.error);
   }, [language]);
-  return <LanguageProvider value={language}><AppContent language={language} setLanguage={setLanguage} /></LanguageProvider>;
+  return <ThemeProvider value={{ theme, setTheme }}><LanguageProvider value={language}><AppContent language={language} setLanguage={setLanguage} /></LanguageProvider></ThemeProvider>;
 }
 
 type Page = "home" | "settings" | "interfaces" | "diagnostics" | "device" | "peer" | "about";
 function AppContent({ language, setLanguage }: { language: Language; setLanguage: (language: Language) => void }) {
+  const { theme, setTheme } = useTheme();
   const [manualInterface, setManualInterface] = useState(""); const [interfaceInput, setInterfaceInput] = useState(""); const [interfaces, setInterfaces] = useState<string[]>([]); const [refreshKey, setRefreshKey] = useState(0); const [interfaceError, setInterfaceError] = useState(""); const [link, setLink] = useState<UsbLink | null>(); const [linkFailed, setLinkFailed] = useState(false); const [resetting, setResetting] = useState(false); const [resetMessage, setResetMessage] = useState(""); const [device, setDevice] = useState<DeviceStatus>(); const [failed, setFailed] = useState(false); const [peer, setPeer] = useState<Peer>(); const [page, setPage] = useState<Page>("home"); const [collapsed, setCollapsed] = useState(false);
   const [autostart, setAutostart] = useState(false); const [autostartError, setAutostartError] = useState(""); const [autostartSaving, setAutostartSaving] = useState(false);
   useEffect(() => { void invoke<boolean>("autostart_enabled").then(setAutostart).catch((error) => setAutostartError(String(error))); }, []);
@@ -212,6 +227,11 @@ function AppContent({ language, setLanguage }: { language: Language; setLanguage
         <div className="tray-preference">
           <label><span><b>语言 / Language</b><small>选择界面语言</small></span>
             <select aria-label="语言 / Language" value={language} onChange={(event) => setLanguage(event.target.value as Language)}><option value="zh">中文</option><option value="en">English</option></select>
+          </label>
+        </div>
+        <div className="tray-preference">
+          <label><span><b>外观主题</b><small>跟随系统、浅色或深色</small></span>
+            <select aria-label="外观主题" value={theme} onChange={(event) => setTheme(event.target.value as ThemePreference)}><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select>
           </label>
         </div>
         <div className="tray-preference">
