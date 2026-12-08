@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
+import { Localize, translate, useLanguage } from "./i18n";
 import SystemMark from "./SystemMark";
 import "./details.css";
 
@@ -28,6 +29,7 @@ const bytes = (n: number | null) => {
 };
 
 export default function SystemDetails({ peerData }: { peerData?: SystemDetailsData | null }) {
+  const language = useLanguage();
   const remote = peerData !== undefined;
   const [local, setDetails] = useState<SystemDetailsData | null>(null);
   const [error, setError] = useState("");
@@ -40,11 +42,11 @@ export default function SystemDetails({ peerData }: { peerData?: SystemDetailsDa
   }, [remote]);
   const details = remote ? peerData : local;
 
-  return <main className="system-details" aria-labelledby="system-details-title">
+  return <Localize><main className="system-details" aria-labelledby="system-details-title">
     <header className="system-details-header"><p className="system-details-eyebrow">LINEKIN · SYSTEM</p><h1 id="system-details-title">系统详情</h1><p className="system-details-subtitle">{remote ? "对端运行环境与硬件概览" : "本机运行环境与硬件概览"}</p></header>
     {remote && !details && <p role="status">对端尚未提供系统详情。</p>}
     {!remote && loading && <p role="status">正在读取系统信息…</p>}
-    {!remote && error && <p role="alert">读取部分系统详情失败：{error}</p>}
+    {!remote && error && <p role="alert">{translate("读取部分系统详情失败：", language)}{error}</p>}
     {details && <>
       <section className="system-hero">
         <span className="system-mark" aria-hidden="true">
@@ -70,5 +72,5 @@ export default function SystemDetails({ peerData }: { peerData?: SystemDetailsDa
       </section>
       <p className="system-details-note">信息由操作系统提供；因平台权限或系统版本不同，部分硬件详情可能不可用。</p>
     </>}
-  </main>;
+  </main></Localize>;
 }

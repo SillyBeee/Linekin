@@ -79,10 +79,11 @@ fn setup_desktop_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Er
     #[cfg(target_os = "linux")]
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 
-    let show = MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
-    let hide = MenuItem::with_id(app, "hide", "隐藏窗口", true, None::<&str>)?;
-    let connect = MenuItem::with_id(app, "connect", "打开连接页面", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "退出应用", true, None::<&str>)?;
+    let [show_label, hide_label, connect_label, quit_label] = TRAY_ZH;
+    let show = MenuItem::with_id(app, "show", show_label, true, None::<&str>)?;
+    let hide = MenuItem::with_id(app, "hide", hide_label, true, None::<&str>)?;
+    let connect = MenuItem::with_id(app, "connect", connect_label, true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &hide, &connect, &quit])?;
     let icon = app.default_window_icon().cloned().ok_or("缺少 Linekin 应用图标")?;
     let builder = TrayIconBuilder::new()
@@ -117,6 +118,7 @@ fn setup_desktop_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Er
             }
         });
     let tray = builder.build(app)?;
+    app.manage(TrayLabels([show, hide, connect, quit]));
     app.manage(tray);
     Ok(())
 }
@@ -168,6 +170,32 @@ fn finish_hide(window: &tauri::Window, has_host: bool) {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod tray_runtime;
+
+mod autostart;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct TrayLabels([tauri::menu::MenuItem<tauri::Wry>; 4]);
+
+const TRAY_ZH: [&str; 4] = ["显示窗口", "隐藏窗口", "打开连接页面", "退出应用"];
+
+#[tauri::command]
+fn set_tray_language(app: tauri::AppHandle, language: String) -> Result<(), String> {
+    let labels = match language.as_str() {
+        "zh" => TRAY_ZH,
+        "en" => ["Show Window", "Hide Window", "Open Connection Page", "Quit Linekin"],
+        _ => return Err("Unsupported language".into()),
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use tauri::Manager;
+        if let Some(menu) = app.try_state::<TrayLabels>() {
+            for (item, label) in menu.0.iter().zip(labels) {
+                item.set_text(label).map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
 
 mod hardware;
 
@@ -1159,6 +1187,9 @@ fn main() {
             sharing_cancel,
             auto_pair::approve_pairing,
             pairing_sas_displayed,
+            autostart::autostart_enabled,
+            autostart::set_autostart_enabled,
+            set_tray_language,
             close_to_tray_enabled,
             set_close_to_tray_enabled,
             open_mac_sharing,

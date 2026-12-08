@@ -692,7 +692,8 @@ button:disabled {
 .settings-menu button { display: flex; align-items: center; justify-content: space-between; padding: 16px; border: 1px solid #dedfe3; border-radius: 10px; background: white; text-align: left; color: inherit; cursor: pointer; }
 .settings-menu button:hover { background: #f4f6fa; }
 .settings-menu small { display: block; margin-top: 4px; color: #626974; }
-.tray-preference { margin-top: 12px; padding: 16px; border: 1px solid #dedfe3; border-radius: 10px; background: white; }
+.tray-preference, .tray-preference + .settings-menu { margin-top: 12px; }
+.tray-preference { padding: 16px; border: 1px solid #dedfe3; border-radius: 10px; background: white; }
 .tray-preference label { display: flex; align-items: center; justify-content: space-between; gap: 20px; cursor: pointer; }
 .tray-preference b { display: block; }
 .tray-preference small { display: block; margin-top: 4px; color: #626974; }
