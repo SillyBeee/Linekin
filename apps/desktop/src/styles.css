@@ -692,6 +692,12 @@ button:disabled {
 .settings-menu button { display: flex; align-items: center; justify-content: space-between; padding: 16px; border: 1px solid #dedfe3; border-radius: 10px; background: white; text-align: left; color: inherit; cursor: pointer; }
 .settings-menu button:hover { background: #f4f6fa; }
 .settings-menu small { display: block; margin-top: 4px; color: #626974; }
+.tray-preference { margin-top: 12px; padding: 16px; border: 1px solid #dedfe3; border-radius: 10px; background: white; }
+.tray-preference label { display: flex; align-items: center; justify-content: space-between; gap: 20px; cursor: pointer; }
+.tray-preference b { display: block; }
+.tray-preference small { display: block; margin-top: 4px; color: #626974; }
+.tray-preference input { width: 18px; height: 18px; accent-color: #285ca9; flex: none; }
+.tray-preference .notice { margin: 12px 0 0; }
 .diagnostic-list { display: grid; grid-template-columns: minmax(100px,1fr) 2fr; margin: 0; }
 .diagnostic-list dt, .diagnostic-list dd { margin: 0; padding: 12px 4px; border-bottom: 1px solid #e5e7eb; overflow-wrap: anywhere; }
 .diagnostic-list dt { color: #58616d; }

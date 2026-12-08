@@ -80,6 +80,27 @@ function PairingForm({ addresses, interfaceName, peer, setPeer }: { addresses: s
 }
 function App() {
   const [manualInterface, setManualInterface] = useState(""); const [interfaceInput, setInterfaceInput] = useState(""); const [interfaces, setInterfaces] = useState<string[]>([]); const [refreshKey, setRefreshKey] = useState(0); const [interfaceError, setInterfaceError] = useState(""); const [link, setLink] = useState<UsbLink | null>(); const [linkFailed, setLinkFailed] = useState(false); const [resetting, setResetting] = useState(false); const [resetMessage, setResetMessage] = useState(""); const [device, setDevice] = useState<DeviceStatus>(); const [failed, setFailed] = useState(false); const [peer, setPeer] = useState<Peer>(); const [page, setPage] = useState<"home" | "settings" | "interfaces" | "diagnostics" | "device" | "peer">("home"); const [collapsed, setCollapsed] = useState(false);
+  const [closeToTray, setCloseToTray] = useState(true); const [closeToTraySaving, setCloseToTraySaving] = useState(false); const [closeToTrayError, setCloseToTrayError] = useState("");
+  useEffect(() => { void invoke<boolean>("close_to_tray_enabled").then(setCloseToTray).catch((error) => setCloseToTrayError(String(error))); }, []);
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void listen("tray-open-connection", () => setPage("home")).then((stop) => {
+      if (cancelled) stop(); else unlisten = stop;
+    });
+    return () => { cancelled = true; unlisten?.(); };
+  }, []);
+  const [trayWarning, setTrayWarning] = useState("");
+  useEffect(() => {
+    const subscription = listen<string>("tray-warning", ({ payload }) => setTrayWarning(payload));
+    return () => { void subscription.then(unlisten => unlisten()).catch(console.error); };
+  }, []);
+  async function updateCloseToTray(enabled: boolean) {
+    setCloseToTrayError(""); setCloseToTraySaving(true);
+    try { setCloseToTray(await invoke<boolean>("set_close_to_tray_enabled", { enabled })); }
+    catch (error) { setCloseToTrayError(String(error)); }
+    finally { setCloseToTraySaving(false); }
+  }
   const interfaceName = manualInterface || link?.interface || "";
   useEffect(() => { let active = true; let timer: ReturnType<typeof setTimeout>; async function refresh() { try { if (manualInterface) { const status = await invoke<UsbLink | null>("usb_link", { interface: manualInterface }); if (active) setLink(status); } else { const names = await invoke<string[]>("usb_interfaces"); if (!active) return; setInterfaces(names); const links = await Promise.all(names.map((name) => invoke<UsbLink | null>("usb_link", { interface: name }))); if (active) setLink(current => selectUsbLink(links, current?.interface)); } if (active) { setLinkFailed(false); setInterfaceError(""); } } catch (reason) { if (active) { setLinkFailed(true); setInterfaceError(String(reason)); } } finally { if (active) timer = setTimeout(refresh, 2500); } } void refresh(); return () => { active = false; clearTimeout(timer); }; }, [manualInterface, refreshKey]);
   useEffect(() => { let active = true; invoke<DeviceStatus>("device_status").then((status) => { if (active) setDevice(status); }, () => { if (active) setFailed(true); }); return () => { active = false; }; }, []);
@@ -156,6 +177,7 @@ function App() {
           <dt>对端 IPv4</dt><dd>{diagnostics?.connected ? diagnostics.peerProfile?.details.usbIpv4 || "暂无地址" : "—"}</dd>
           <dt>安全连接</dt><dd>{diagnosticError ? "读取失败" : !diagnostics ? "读取中…" : diagnostics.connected ? "已建立" : "未建立"}</dd>
           <dt>供网状态</dt><dd>{!diagnostics?.connected ? "—" : {direct: "仅 USB 直连", localShares: "本机供网", peerShares: "对端供网"}[diagnostics.mode]}</dd>
+      {trayWarning && <div className="notice" role="alert">{trayWarning} <button type="button" onClick={() => setTrayWarning("")}>知道了</button></div>}
         </dl>
         {[interfaceError, diagnosticError, diagnostics?.lastError, diagnostics?.rollbackError].filter(Boolean).map((error, index) => <p key={index} className="notice" role="status">{error}</p>)}
       </div>}
@@ -164,6 +186,12 @@ function App() {
         <header className="page-heading"><h1>连接与接口</h1></header>
         <section id="usb-settings" className="focus usb-settings" aria-label="USB 接口设置"><div className="head"><div><h2>USB 网络接口</h2><p className="context">自动发现或手动指定连接对端的接口。</p></div><span className={`status ${link?.active ? "online" : "offline"}`}>{linkFailed ? "读取失败" : link?.active ? "已连接" : "等待连接"}</span></div>
       {linkFailed ? <p className="notice" role="alert">无法读取 USB 接口：{interfaceError}</p> : link === null ? <p>{manualInterface ? "未找到选定的 USB 接口。" : interfaces.length > 1 ? "检测到多个 USB 接口，请选择用于连接对端的接口。" : "等待 USB 网卡，请检查直连线和驱动。"}</p> : link ? <p className="context">{link.interface} · {link.active === null ? "状态未知" : link.active ? "链路已激活" : "链路未激活"} {link.active && link.addresses.length ? `· ${link.addresses.join(" · ")}` : ""}</p> : <p>正在读取接口状态…</p>}
+        {(device?.os === "linux" || device?.os === "macos") && <div className="tray-preference">
+          <label><span><b>关闭窗口时隐藏到后台</b><small>关闭窗口后 Linekin 继续运行，可从{device?.os === "macos" ? "顶部菜单栏" : "系统托盘"}恢复或退出。</small></span>
+            <input type="checkbox" checked={closeToTray} disabled={closeToTraySaving} onChange={(event) => void updateCloseToTray(event.target.checked)} />
+          </label>
+          {closeToTrayError && <p className="notice" role="alert">托盘设置保存失败：{closeToTrayError}</p>}
+        </div>}
       <form className="usb-form" onSubmit={(event) => { event.preventDefault(); const name = interfaceInput.trim(); if (!resetting && name) chooseInterface(name); }}><label>网络接口 <input value={interfaceInput} onChange={(event) => setInterfaceInput(event.target.value)} disabled={resetting} placeholder="自动检测" /></label><button className="act" type="button" disabled={resetting} onClick={() => chooseInterface("")}>自动查找</button><button className="act" type="submit" disabled={resetting || !interfaceInput.trim()}>应用</button></form>
       {interfaces.length > 0 && <div className="choices" aria-label="可用 USB 网卡">{interfaces.map((name) => <button className="act" key={name} type="button" disabled={resetting} onClick={() => chooseInterface(name)}>{name}</button>)}</div>}{device?.os === "linux" && <button className="act" type="button" disabled={resetting || !link || linkFailed} onClick={() => void restoreNetwork()}>恢复原配置</button>}{resetMessage && <p role="status" className="notice">{resetMessage}</p>}
     </section>

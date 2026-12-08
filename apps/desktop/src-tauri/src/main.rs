@@ -2,6 +2,173 @@
 
 use std::process::Command;
 
+#[derive(Default)]
+struct CloseToTrayPreference(std::sync::atomic::AtomicBool);
+
+impl CloseToTrayPreference {
+    fn enabled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UiPreferencesFile {
+    #[serde(default = "default_close_to_tray")]
+    close_to_tray: bool,
+}
+
+fn default_close_to_tray() -> bool { true }
+
+fn ui_preferences_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    use tauri::Manager;
+    Ok(app.path().app_config_dir().map_err(|error| error.to_string())?.join("preferences.json"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn load_close_to_tray(app: &tauri::AppHandle) -> bool {
+    ui_preferences_path(app)
+        .ok()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|data| serde_json::from_slice::<UiPreferencesFile>(&data).ok())
+        .map(|preferences| preferences.close_to_tray)
+        .unwrap_or(true)
+}
+
+#[tauri::command]
+fn close_to_tray_enabled(state: tauri::State<'_, CloseToTrayPreference>) -> bool {
+    state.enabled()
+}
+
+#[tauri::command]
+fn set_close_to_tray_enabled(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, CloseToTrayPreference>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let path = ui_preferences_path(&app)?;
+    let parent = path.parent().ok_or("设置路径无父目录")?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec(&UiPreferencesFile { close_to_tray: enabled })
+        .map_err(|error| error.to_string())?;
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, bytes).map_err(|error| error.to_string())?;
+    if let Err(error) = std::fs::rename(&temp, &path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error.to_string());
+    }
+    state.0.store(enabled, std::sync::atomic::Ordering::SeqCst);
+    Ok(enabled)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn show_main_window(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn setup_desktop_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    use tauri::{Emitter, Manager};
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::TrayIconBuilder;
+    #[cfg(target_os = "linux")]
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+
+    let show = MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
+    let hide = MenuItem::with_id(app, "hide", "隐藏窗口", true, None::<&str>)?;
+    let connect = MenuItem::with_id(app, "connect", "打开连接页面", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出应用", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &hide, &connect, &quit])?;
+    let icon = app.default_window_icon().cloned().ok_or("缺少 Linekin 应用图标")?;
+    let builder = TrayIconBuilder::new()
+        .icon(icon)
+        .tooltip("Linekin")
+        .menu(&menu)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => show_main_window(app),
+            "hide" => {
+                use tauri::Manager;
+                if let Some(window) = app.get_webview_window("main") {
+                    finish_hide(&window.as_ref().window(), true);
+                }
+            }
+            "connect" => {
+                show_main_window(app);
+                let _ = app.emit("tray-open-connection", ());
+            }
+            // ExitRequested performs the same network rollback as closing the app.
+            "quit" => app.exit(0),
+            _ => {}
+        });
+    #[cfg(target_os = "linux")]
+    let builder = builder.on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    let tray = builder.build(app)?;
+    app.manage(tray);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn handle_desktop_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    use tauri::Manager;
+    if window.label() != "main" {
+        return;
+    }
+    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        let session = window.try_state::<tray_runtime::TraySession>();
+        if !tray_runtime::intercept_close(
+            window.state::<CloseToTrayPreference>().enabled(),
+            session.as_deref(),
+        ) {
+            return;
+        }
+        api.prevent_close();
+        #[cfg(target_os = "macos")]
+        finish_hide(window, true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::sync::atomic::Ordering;
+            let session = session.expect("tray session checked above");
+            if session.checking_host.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let window = window.clone();
+            gio::glib::MainContext::default().spawn_from_within(move || async move {
+                let has_host = tray_runtime::linux::host_available().await;
+                if window.state::<CloseToTrayPreference>().enabled() {
+                    finish_hide(&window, has_host);
+                }
+                window.state::<tray_runtime::TraySession>().checking_host.store(false, Ordering::Release);
+            });
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn finish_hide(window: &tauri::Window, has_host: bool) {
+    use tauri::Emitter;
+    if let Err(message) = tray_runtime::hide_if_recoverable(has_host, || window.hide()) {
+        eprintln!("{message}");
+        let _ = window.emit("tray-warning", message);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod tray_runtime;
+
 mod hardware;
 
 #[tauri::command]
@@ -955,6 +1122,28 @@ fn main() {
                         if let Some(session) = owners.manual.as_mut() {
                             session.rollback().map_err(|e| e.to_string())?;
                             owners.manual = None;
+        .manage(CloseToTrayPreference(std::sync::atomic::AtomicBool::new(true)))
+        .on_window_event(|window, event| {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            handle_desktop_window_event(window, event);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let _ = (window, event);
+        })
+        .setup(|_app| {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                use tauri::Manager;
+                let enabled = load_close_to_tray(&_app.handle());
+                _app.state::<CloseToTrayPreference>()
+                    .0
+                    .store(enabled, std::sync::atomic::Ordering::SeqCst);
+                match setup_desktop_tray(_app) {
+                    Ok(()) => { _app.manage(tray_runtime::TraySession::new()); }
+                    Err(error) => eprintln!("Linekin tray unavailable; using normal window close: {error}"),
+                }
+            }
+            Ok(())
+        })
                         }
                         Ok(())
                     })();
@@ -970,5 +1159,7 @@ fn main() {
                     }
                 });
             }
+            close_to_tray_enabled,
+            set_close_to_tray_enabled,
         });
 }
