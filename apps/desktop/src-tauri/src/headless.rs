@@ -141,6 +141,7 @@ pub fn run() -> Result<(), String> {
         interface: interface.to_owned(),
         identity,
         trusted_pin: other,
+        trace: None,
     })
     .map_err(|e| e.to_string())?;
     let result = std::thread::scope(|scope| -> io::Result<()> {

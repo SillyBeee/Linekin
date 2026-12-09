@@ -24,9 +24,9 @@ if [[ -z "$RUSTC_BIN" || ! -x "$RUSTC_BIN" ]]; then
   echo "error: rustc not found; set RUSTC or install the macOS Rust toolchain" >&2
   exit 2
 fi
-export PATH="$(dirname "$RUSTC_BIN"):$PATH"
+export PATH="$(dirname "$RUSTC_BIN"):$ROOT/target/pnpm-bin:$PATH"
 if ! command -v pnpm >/dev/null 2>&1; then
-  echo "error: pnpm not found; install pnpm 10 or add it to PATH" >&2
+  echo "error: pnpm not found; expected bundled project shim in target/pnpm-bin" >&2
   exit 2
 fi
 
@@ -57,13 +57,13 @@ TAURI_ARGS=(--bundles app)
 if [[ -n "${LINEKIN_TAURI_CONFIG:-}" ]]; then
   TAURI_ARGS+=(--config "$LINEKIN_TAURI_CONFIG")
 fi
-pnpm --dir "$ROOT/apps/desktop" exec tauri build "${TAURI_ARGS[@]}"
-
-if [[ -n "${LINEKIN_APP_BUNDLE:-}" ]]; then
-  APP_BUNDLE="$LINEKIN_APP_BUNDLE"
-else
-  APP_BUNDLE="$TARGET_DIR/release/bundle/macos/Linekin.app"
+TAURI_CLI="$ROOT/target/tauri-cli/bin/cargo-tauri"
+if [[ ! -x "$TAURI_CLI" ]]; then
+  echo "error: Rust Tauri CLI is unavailable: $TAURI_CLI" >&2
+  exit 2
 fi
+(cd "$TAURI_DIR" && "$TAURI_CLI" build --bundles app --config '{"build":{"beforeBuildCommand":""}}')
+APP_BUNDLE="$TARGET_DIR/release/bundle/macos/Linekin.app"
 if [[ ! -d "$APP_BUNDLE/Contents" ]]; then
   echo "error: expected Tauri app bundle was not produced: $APP_BUNDLE" >&2
   exit 1

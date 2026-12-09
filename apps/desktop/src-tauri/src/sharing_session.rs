@@ -7,6 +7,7 @@
 //! and stays available for another `stop()` retry. This module is intentionally
 //! not registered by editing `main.rs`.
 
+use crate::connection_trace::ConnectionTrace;
 use link_core::{
     pairing::{CertificatePin, PairingIdentity},
     sharing::{Action, Message, RequestId, Role, Sharing},
@@ -18,7 +19,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{mpsc, Arc, Mutex},
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const SHARING_PORT: u16 = 42792;
@@ -59,6 +60,10 @@ pub struct Status {
     pub restoring: bool,
     pub rollback_error: Option<String>,
     pub last_error: Option<String>,
+    pub peer_pin: Option<String>,
+    pub interface: Option<String>,
+    pub attempt_id: Option<String>,
+    pub last_connected_at: Option<u64>,
 }
 impl Default for Status {
     fn default() -> Self {
@@ -73,6 +78,10 @@ impl Default for Status {
             restoring: false,
             rollback_error: None,
             last_error: None,
+            peer_pin: None,
+            interface: None,
+            attempt_id: None,
+            last_connected_at: None,
         }
     }
 }
@@ -90,6 +99,7 @@ pub struct Config {
     pub interface: String,
     pub identity: Arc<PairingIdentity>,
     pub trusted_pin: CertificatePin,
+    pub trace: Option<ConnectionTrace>,
 }
 
 #[derive(Debug)]
@@ -840,11 +850,40 @@ fn run_worker(
     rx: mpsc::Receiver<Command>,
     status: Arc<Mutex<Status>>,
 ) {
+    let trace = config.trace.clone().unwrap_or_else(|| {
+        ConnectionTrace::new(
+            Some(&config.interface),
+            Some(&config.local.to_string()),
+            None,
+            None,
+            None,
+        )
+    });
+    if let Ok(mut s) = status.lock() {
+        s.interface = Some(config.interface.clone());
+        s.peer_pin = Some(config.trusted_pin.to_string());
+        s.attempt_id = Some(trace.attempt_id().to_owned());
+    }
     let mut stop_requested = false;
     loop {
-        if let Ok(mut s) = status.lock() {
+        let attempt_number = if let Ok(mut s) = status.lock() {
             s.listening = matches!(direction, PeerDirection::Listener);
             s.connection_attempts = s.connection_attempts.saturating_add(1);
+            s.connection_attempts
+        } else {
+            0
+        };
+        if attempt_number == 1 {
+            trace.event(
+                "sharing_starting",
+                "started",
+                Some(match direction {
+                    PeerDirection::Listener => "tls-listen",
+                    PeerDirection::Dialer(_) => "tls-dial",
+                }),
+            );
+        } else {
+            trace.event("retrying", "retrying", Some("sharing_tls"));
         }
         let result = match direction {
             PeerDirection::Listener => {
@@ -853,7 +892,12 @@ fn run_worker(
                 SharingListener::bind(local, config.expected_peer).and_then(|listener| {
                     // This timeout bounds both accept and TLS handshake. It is long enough
                     // for authentication and retried afterwards so stop remains bounded.
-                    listener.accept_with_profile(Duration::from_secs(5), &config.identity, config.trusted_pin, config.local_profile.as_ref())
+                    listener.accept_with_profile(
+                        Duration::from_secs(5),
+                        &config.identity,
+                        config.trusted_pin,
+                        config.local_profile.as_ref(),
+                    )
                 })
             }
             PeerDirection::Dialer(remote) => {
@@ -871,12 +915,24 @@ fn run_worker(
         };
         match result {
             Ok(transport) => {
+                trace.event(
+                    "sharing_connected",
+                    "succeeded",
+                    Some(&format!("tls_attempt={attempt_number}")),
+                );
+                let connected_at = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+                    .try_into()
+                    .unwrap_or(u64::MAX);
                 let side = transport.side();
                 if let Ok(mut s) = status.lock() {
                     s.peer_info = transport.peer_info.clone();
                     s.connected = true;
                     s.listening = false;
                     s.last_error = None;
+                    s.last_connected_at = Some(connected_at);
                 }
                 let machine =
                     Sharing::new(&Connection::Paired(Mode::Direct), side, REQUEST_TIMEOUT)
@@ -893,7 +949,7 @@ fn run_worker(
                     rollback_retry_policy: RollbackRetryPolicy::new(),
                     status: status.clone(),
                 };
-                let stop = drive(&rx, &mut d, &mut stop_requested);
+                let stop = drive(&rx, &mut d, &mut stop_requested, &trace);
                 let actions = d.machine.disconnect();
                 let has_rollback = actions.iter().any(|a| matches!(a, Action::Rollback(_, _)));
                 d.handle(actions, Instant::now());
@@ -904,7 +960,7 @@ fn run_worker(
                     });
                 }
                 if let Ok(mut s) = status.lock() {
-                    s.peer_info = None;
+                    // Keep the last authenticated peer profile while transport reconnects.
                     s.connected = false;
                 }
                 // Never drop the dispatcher/session after a failed rollback.
@@ -944,11 +1000,24 @@ fn run_worker(
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
+                trace.failure(
+                    "failed",
+                    &format!("sharing_tls timeout attempt={attempt_number}: {e}"),
+                    true,
+                );
+                if let Ok(mut s) = status.lock() {
+                    s.last_error = Some(e.to_string());
+                }
                 if idle_commands(&rx, &mut stop_requested) {
                     break;
                 }
             }
             Err(e) => {
+                trace.failure(
+                    "failed",
+                    &format!("sharing_tls attempt={attempt_number}: {e}"),
+                    true,
+                );
                 if let Ok(mut s) = status.lock() {
                     s.last_error = Some(e.to_string());
                 }
@@ -964,8 +1033,7 @@ fn run_worker(
     }
     if let Ok(mut s) = status.lock() {
         s.listening = false;
-        s.peer_info = None;
-                    s.connected = false;
+        s.connected = false;
         s.mode = SessionMode::Direct;
         s.request = None;
         s.awaiting_approval = false;
@@ -977,6 +1045,7 @@ fn drive<T: Transport>(
     rx: &mpsc::Receiver<Command>,
     d: &mut Dispatcher<T>,
     stop: &mut bool,
+    connection_trace: &ConnectionTrace,
 ) -> bool {
     loop {
         let command = match rx.recv_timeout(IO_TICK) {
@@ -1032,11 +1101,15 @@ fn drive<T: Transport>(
             Ok(Some(message)) => d.receive_message(message),
             Ok(None) => {}
             Err(e) => {
+                connection_trace.failure(
+                    "failed",
+                    &format!("sharing_transport_disconnected: {e}"),
+                    true,
+                );
                 d.set_error(e.to_string());
                 let actions = d.machine.disconnect();
                 d.handle(actions, Instant::now());
                 if let Ok(mut s) = d.status.lock() {
-                    s.peer_info = None;
                     s.connected = false;
                 }
                 return false;
@@ -1704,6 +1777,7 @@ mod tests {
             connect_to: Some(target),
             interface: "test-interface".into(),
             trusted_pin: identity.pin(),
+            trace: None,
             identity,
         })
         .unwrap();
@@ -1733,7 +1807,8 @@ mod tests {
         let local = SocketAddr::from(([127, 0, 0, 1], 0));
         let config = |identity, trusted_pin, connect_to| Config {
             local_profile: Some(link_core::pairing::DeviceInfo {
-                name: "USB host".into(), platform: "linux".into(),
+                name: "USB host".into(),
+                platform: "linux".into(),
                 details: Some(serde_json::json!({"usbIpv4": "169.254.1.2"})),
             }),
             local,
@@ -1742,6 +1817,7 @@ mod tests {
             interface: "test-interface".into(),
             identity,
             trusted_pin,
+            trace: None,
         };
         let listener = SharingHandle::start(config(server.clone(), client.pin(), None)).unwrap();
         let mut dialer_config = config(
@@ -1761,14 +1837,49 @@ mod tests {
         wait(&listener);
         let attempts = listener.status().unwrap().connection_attempts;
         dialer.stop().unwrap();
+        let disconnected_by = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = listener.status().unwrap();
+            if !status.connected {
+                assert!(
+                    status.peer_info.is_some(),
+                    "last authenticated peer profile must survive transport disconnect"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < disconnected_by,
+                "listener did not observe transport disconnect"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         dialer.stop_for_replacement().unwrap();
-        dialer_config.local_profile.as_mut().unwrap().details = Some(serde_json::json!({"usbIpv4": "169.254.1.3"}));
+        dialer_config.local_profile.as_mut().unwrap().details =
+            Some(serde_json::json!({"usbIpv4": "169.254.1.3"}));
         let replacement = SharingHandle::start(dialer_config).unwrap();
         wait(&replacement);
         wait(&listener);
         assert!(listener.status().unwrap().connection_attempts > attempts);
-        assert_eq!(listener.status().unwrap().peer_info.unwrap().details.unwrap()["usbIpv4"], "169.254.1.3");
-        assert_eq!(replacement.status().unwrap().peer_info.unwrap().details.unwrap()["usbIpv4"], "169.254.1.2");
+        assert_eq!(
+            listener
+                .status()
+                .unwrap()
+                .peer_info
+                .unwrap()
+                .details
+                .unwrap()["usbIpv4"],
+            "169.254.1.3"
+        );
+        assert_eq!(
+            replacement
+                .status()
+                .unwrap()
+                .peer_info
+                .unwrap()
+                .details
+                .unwrap()["usbIpv4"],
+            "169.254.1.2"
+        );
         replacement.stop().unwrap();
         listener.stop().unwrap();
     }
@@ -1785,6 +1896,7 @@ mod tests {
             connect_to: None,
             interface: "test-interface".into(),
             trusted_pin: identity.pin(),
+            trace: None,
             identity,
         })
         .unwrap();
@@ -1819,6 +1931,7 @@ mod tests {
             connect_to: None,
             interface: "lo".into(),
             trusted_pin: identity.pin(),
+            trace: None,
             identity,
         };
         assert!(matches!(
@@ -1838,6 +1951,7 @@ mod tests {
             connect_to: None,
             interface: "usb-test".into(),
             trusted_pin: identity.pin(),
+            trace: None,
             identity,
         };
         assert_eq!(peer_direction(&config).unwrap(), PeerDirection::Listener);
@@ -1873,6 +1987,7 @@ mod tests {
             connect_to: None,
             interface: "lo".into(),
             trusted_pin: identity.pin(),
+            trace: None,
             identity,
         };
         assert!(matches!(

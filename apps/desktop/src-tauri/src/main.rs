@@ -485,6 +485,7 @@ impl NetworkControl {
 }
 mod mac_supplier;
 mod sharing_session;
+mod connection_trace;
 
 fn supplier_capability() -> Result<(), String> {
     static CHECK: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
@@ -529,6 +530,12 @@ struct SharingStatusDto {
     rollback_error: Option<String>,
     supplier_available: bool,
     supplier_unavailable_reason: Option<String>,
+    peer_pin: Option<String>,
+    interface: Option<String>,
+    listening: bool,
+    connection_attempts: u64,
+    last_connected_at: Option<u64>,
+    attempt_id: Option<String>,
 }
 
 fn request_id_string(id: sharing_session::SessionRequestId) -> String {
@@ -561,6 +568,12 @@ async fn sharing_status(app: tauri::AppHandle) -> Result<SharingStatusDto, Strin
                 rollback_error: None,
                 supplier_available,
                 supplier_unavailable_reason,
+                peer_pin: None,
+                interface: None,
+                listening: false,
+                connection_attempts: 0,
+                last_connected_at: None,
+                attempt_id: None,
             });
         };
         let status = managed.handle.status().map_err(|e| e.to_string())?;
@@ -591,6 +604,12 @@ async fn sharing_status(app: tauri::AppHandle) -> Result<SharingStatusDto, Strin
             rollback_error: status.rollback_error,
             supplier_available,
             supplier_unavailable_reason,
+            peer_pin: Some(managed.pin.to_string()),
+            interface: Some(managed.interface.clone()),
+            listening: status.listening,
+            connection_attempts: status.connection_attempts,
+            last_connected_at: status.last_connected_at,
+            attempt_id: status.attempt_id,
         })
     })
     .await
@@ -789,6 +808,7 @@ async fn linux_network_mode(
 #[derive(Default)]
 struct PairingControl(
     std::sync::Mutex<Option<std::sync::Arc<link_core::pairing::PairingIdentity>>>,
+    std::sync::Mutex<Option<serde_json::Value>>,
 );
 
 mod auto_pair;
@@ -859,6 +879,27 @@ struct PeerDetails {
     details: Option<serde_json::Value>,
 }
 
+#[tauri::command]
+fn cached_peer_profile(state: tauri::State<'_, PairingControl>) -> Option<serde_json::Value> {
+    state.1.lock().ok().and_then(|profile| profile.clone())
+}
+
+#[tauri::command]
+fn clear_cached_peer_profile(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+    {
+        let control = app.state::<PairingControl>();
+        let mut profile = control.1.lock().map_err(|error| error.to_string())?;
+        *profile = None;
+    }
+    let state = app.state::<NetworkControl>();
+    let mut owners = state.owners()?;
+    if let Some(sharing) = owners.sharing.take() {
+        sharing.handle.stop().map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn pairing_audit(event: &'static str) {
     if std::env::var_os("LINEKIN_SHARING_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")) {
         use std::io::Write;
@@ -895,6 +936,27 @@ async fn pair_peer(
     listen: bool,
     trusted_only: Option<bool>,
 ) -> Result<PeerDetails, String> {
+    use tauri::Manager;
+    let local_pin = pairing_pin(app.clone(), app.state::<PairingControl>()).ok();
+    let trace = connection_trace::ConnectionTrace::new(
+        Some(&interface), Some(&local), Some(&remote), local_pin.as_deref(), Some(&pin),
+    ).with_app(app.clone());
+    trace.event("pairing_started", "started", Some(if listen { "listener" } else { "dialer" }));
+    let result = pair_peer_inner(app, interface, local, remote, pin, listen, trusted_only, trace.clone()).await;
+    if let Err(error) = &result { trace.failure("failed", error, true); }
+    result
+}
+
+async fn pair_peer_inner(
+    app: tauri::AppHandle,
+    interface: String,
+    local: String,
+    remote: String,
+    pin: String,
+    listen: bool,
+    trusted_only: Option<bool>,
+    trace: connection_trace::ConnectionTrace,
+) -> Result<PeerDetails, String> {
     use link_core::pairing::{pair_connect, pair_connect_first_use, DeviceInfo, PairingListener};
     use std::{net::SocketAddr, time::Duration};
     use tauri::Emitter;
@@ -903,6 +965,8 @@ async fn pair_peer(
         .await?
         .filter(|link| link.active == Some(true))
         .ok_or("USB 链路未激活")?;
+    trace.event("link_ready", "succeeded", Some(&format!("addresses={}", link.addresses.join(","))));
+    trace.endpoints(None, Some(remote.parse().map_err(|_| "invalid peer endpoint")?));
     tauri::async_runtime::spawn_blocking(move || {
         let parse_endpoint = |value: &str, port: u16| -> Result<SocketAddr, String> {
             if let Ok(ip) = value.parse::<std::net::Ipv6Addr>() {
@@ -921,6 +985,7 @@ async fn pair_peer(
         };
         let mut local: SocketAddr = parse_endpoint(&local, 42791)?;
         let remote: SocketAddr = parse_endpoint(&remote, 42791)?;
+        trace.endpoints(Some(local), Some(remote));
         let allowed = |address: SocketAddr| match address.ip() {
             std::net::IpAddr::V4(ip) => ip.is_link_local(),
             std::net::IpAddr::V6(ip) => ip.is_unicast_link_local(),
@@ -958,7 +1023,17 @@ async fn pair_peer(
             .clone()
             .ok_or("请先生成本机指纹")?;
         let mut hardware = hardware::collect_system_details();
-        hardware.usb_ipv4 = link.addresses.iter().filter_map(|address| address.split('/').next()?.parse::<std::net::Ipv4Addr>().ok()).find(|ip| !ip.is_unspecified() && !ip.is_loopback());
+        hardware.usb_ipv4 = link
+            .addresses
+            .iter()
+            .filter_map(|address| {
+                address
+                    .split('/')
+                    .next()?
+                    .parse::<std::net::Ipv4Addr>()
+                    .ok()
+            })
+            .find(|ip| !ip.is_unspecified() && !ip.is_loopback());
         let local_details = serde_json::to_value(hardware).map_err(|error| error.to_string())?;
         let info = DeviceInfo {
             name: local_hostname().unwrap_or_else(|| "Linekin".into()),
@@ -969,6 +1044,7 @@ async fn pair_peer(
         let directory = pairing_directory(&app)?;
         let known = trust::contains(&directory, pin).map_err(|error| error.to_string())?;
         pairing_audit(if known { "trusted=true" } else { "trusted=false" });
+        trace.event("pairing_started", "started", Some(if known { "trusted_refresh" } else { "first_use" }));
         if trusted_only == Some(true) && !known {
             return Err("自动连接需要已记住的设备".into());
         }
@@ -986,6 +1062,7 @@ async fn pair_peer(
             None
         };
         let confirm_app = app.clone();
+        let callback_trace = trace.clone();
         let mut explicitly_approved = false;
         let approved = &mut explicitly_approved;
         let accept_code = move |code: &str| -> std::io::Result<bool> {
@@ -993,16 +1070,34 @@ async fn pair_peer(
                 confirm_app
                     .emit("pairing-comparison-code", code)
                     .map_err(std::io::Error::other)?;
+                callback_trace.event("approval_required", "waiting", None);
                 pairing_audit("sas_emitted");
                 match receiver.recv_timeout(Duration::from_secs(30)) {
-                    Ok(decision) => { *approved = decision; pairing_audit(if decision {"approved"} else {"rejected"}); Ok(decision) }
-                    Err(e) => { pairing_audit(if matches!(e,std::sync::mpsc::RecvTimeoutError::Timeout) {"approval_timeout"} else {"approval_disconnected"}); Err(std::io::Error::other(e)) }
+                    Ok(decision) => {
+                        *approved = decision;
+                        callback_trace.event("approval_completed", if decision { "succeeded" } else { "cancelled" }, None);
+                        pairing_audit(if decision { "approved" } else { "rejected" });
+                        Ok(decision)
+                    }
+                    Err(e) => {
+                        callback_trace.failure("approval_required", &e.to_string(), true);
+                        pairing_audit(if matches!(e, std::sync::mpsc::RecvTimeoutError::Timeout) {
+                            "approval_timeout"
+                        } else {
+                            "approval_disconnected"
+                        });
+                        Err(std::io::Error::other(e))
+                    }
                 }
             } else {
                 Ok(true)
             }
         };
-        let profile_timeout = if first_use { timeout } else { Duration::from_secs(25) };
+        let profile_timeout = if first_use {
+            timeout
+        } else {
+            Duration::from_secs(25)
+        };
         let paired = if listen {
             PairingListener::bind(local, remote.ip()).and_then(|listener| {
                 if first_use {
@@ -1023,9 +1118,17 @@ async fn pair_peer(
             if let Ok(mut pending) = approval.lock() { *pending = None; }
         }
         let paired = match paired {
-            Ok(peer) => Some(peer),
+            Ok(peer) => {
+                trace.event("pairing_authenticated", "succeeded", None);
+                Some(peer)
+            }
             Err(error) if first_use => return Err(error.to_string()),
-            Err(error) => { pairing_audit("trusted_profile_refresh_unavailable"); eprintln!("trusted profile refresh skipped: {error}"); None }
+            Err(error) => {
+                trace.failure("pairing_authenticated", &format!("trusted_profile_refresh_unavailable: {error}"), true);
+                pairing_audit("trusted_profile_refresh_unavailable");
+                eprintln!("trusted profile refresh skipped: {error}");
+                None
+            }
         };
         let endpoint = paired.as_ref().map_or(remote, |peer| {
             pairing_audit("protocol_success");
@@ -1033,12 +1136,22 @@ async fn pair_peer(
         });
         if first_use {
             remember_first_use(explicitly_approved, || trust::remember(&directory, pin).map_err(|e| e.to_string()))?;
+            trace.event("trust_saved", "succeeded", None);
         }
-        // Never attach cached machine data to a discovery candidate. Validate the
-        // shape before handing any remote-controlled JSON to the renderer.
         let peer_details = paired.as_ref().and_then(|peer| peer.info.details.clone())
             .and_then(|value| serde_json::from_value::<hardware::SystemDetails>(value).ok())
             .and_then(|details| serde_json::to_value(details).ok());
+        if let Some(authenticated_peer) = &paired {
+            let profile = serde_json::json!({
+                "name": authenticated_peer.info.name,
+                "platform": authenticated_peer.info.platform,
+                "address": authenticated_peer.endpoint.to_string(),
+                "pin": pin.to_string(),
+                "trusted": true,
+                "details": peer_details.clone(),
+            });
+            *app.state::<PairingControl>().1.lock().map_err(|error| error.to_string())? = Some(profile);
+        }
 
         let mut sharing_local = local;
         sharing_local.set_port(0);
@@ -1077,6 +1190,7 @@ async fn pair_peer(
                 interface: interface.clone(),
                 identity,
                 trusted_pin: pin,
+                trace: Some(trace.clone()),
             })
             .map_err(|e| format!("启动协同供网通道失败：{e}"))?;
             owners.sharing = Some(ManagedSharing {
@@ -1180,6 +1294,8 @@ fn main() {
             linux_network_mode,
             linux_tap_baseline,
             pairing_pin,
+            cached_peer_profile,
+            clear_cached_peer_profile,
             pair_peer,
             sharing_status,
             sharing_request,

@@ -19,6 +19,8 @@ make test
 
 正常退出和建立失败时，服务先关闭 TAP、释放两个功能，再请求重探测本次接管的原生控制接口。物理移除后，内核会在下次枚举时重新匹配驱动。Linux `make test` 还会验证已发布和已 UP 的网卡、合成 add、过期请求及断开通知方等分支。
 
+每个 CDC-NCM function 有独立的 TAP 和 USB transfer 生命周期。单个 function 的 setup 或 transfer 失败只释放该 function 并记录退出原因，另一个 function 继续运行；只有两端功能都不可用或设备整体移除时，session 才结束并重新枚举。
+
 helper 对每个功能协商 NTB16、无 CRC 和输入块大小，根据设备能力设置最大以太网帧 1514 字节和包过滤器。发送时每块包含一帧，接收支持同块多帧及链式 NDP。USB 块上限为 32 KiB，TAP 使用标准 1500 MTU。非阻塞 TAP 在队列拥塞时允许丢包。进程只设置 TAP 的 MAC、ifalias 和 UP 标志，IP、路由和 DNS 交给系统及上层应用管理。
 
-拔线、传输错误或退出都会取消异步传输、关闭非持久 TAP 并释放已 claim 的接口。拔线后进程继续枚举，可在下一次连接时重建两个 TAP。运行日志由 stderr 输出，可通过 `journalctl -u linekin-ncm` 查看。
+拔线、传输错误或退出都会取消相关异步传输、关闭该 function 的非持久 TAP 并释放已 claim 的接口。拔线后进程继续枚举，可在下一次连接时重建两个 TAP。日志会记录 transfer status、TAP errno 和 session 错误，可通过 `journalctl -u linekin-ncm` 查看。

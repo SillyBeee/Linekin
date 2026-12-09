@@ -1,3 +1,4 @@
+use crate::connection_trace::ConnectionTrace;
 use serde::Serialize;
 use std::{
     io,
@@ -33,18 +34,46 @@ pub async fn discover_peers(
     interface: String,
     local: String,
 ) -> Result<Vec<Candidate>, String> {
+    let trace = ConnectionTrace::discovery(&interface, &local, app.clone());
+    trace.event("discovery_started", "started", None);
     let first = scan_once(app.clone(), interface.clone(), local.clone()).await;
-    match first {
+    let result = match first {
         Err(first) if first.retry => {
+            trace.event("retrying", "retrying", Some(&first.message));
             eprintln!("USB discovery retry: {}", first.message);
             tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(350)))
                 .await
                 .map_err(|e| e.to_string())?;
-            scan_once(app, interface, local).await.map_err(|second| {
-                format!("{}；刷新接口后重试失败：{}", first.message, second.message)
-            })
+            scan_once(app, interface.clone(), local.clone())
+                .await
+                .map_err(|second| {
+                    format!("{}；刷新接口后重试失败：{}", first.message, second.message)
+                })
         }
         other => other.map_err(|e| e.message),
+    };
+    match result {
+        Ok(candidates) => {
+            for candidate in &candidates {
+                trace.candidate(
+                    &interface,
+                    &local,
+                    &candidate.address,
+                    &candidate.pin,
+                    candidate.trusted,
+                );
+            }
+            trace.event(
+                "discovery_started",
+                "succeeded",
+                Some(&format!("candidate_count={}", candidates.len())),
+            );
+            Ok(candidates)
+        }
+        Err(error) => {
+            trace.failure("failed", &error, true);
+            Err(error)
+        }
     }
 }
 

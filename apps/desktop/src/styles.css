@@ -746,7 +746,31 @@ button:disabled {
 :root[data-theme="dark"] .status.online::before, :root[data-theme="dark"] .context i { background: var(--success); }
 :root[data-theme="dark"] .window-error { color: var(--danger); }
 
-:root[data-theme="dark"] .system-details { color: var(--ink); }
+.connection-overview { margin-top: 14px; padding: 14px 16px; border: 1px solid #dedfe3; border-radius: 10px; background: var(--neutral-00); }
+.connection-overview h3 { margin: 0 0 10px; font-size: 15px; }
+.connection-row { display: grid; grid-template-columns: minmax(130px, .8fr) minmax(0, 1.4fr); gap: 10px; align-items: baseline; padding: 7px 0; border-top: 1px solid var(--line); font-size: 13px; }
+.connection-row b { font-weight: 600; }
+.connection-ok { color: #187346; }
+.connection-wait { color: var(--sub); }
+.connection-failed, .connection-message { color: var(--danger); }
+.connection-message { margin: 9px 0; overflow-wrap: anywhere; }
+.connection-overview .act { margin-top: 8px; }
+@media (max-width: 560px) { .connection-row { grid-template-columns: 1fr; gap: 2px; } }
+:root[data-theme="dark"] .connection-overview { background: var(--surface); border-color: var(--stroke); }
+:root[data-theme="dark"] .connection-ok { color: var(--success); }
+.connection-overview { margin-top: 14px; padding: 14px 16px; border: 1px solid #dedfe3; border-radius: 10px; background: var(--neutral-00); }
+.connection-overview h3 { margin: 0 0 10px; font-size: 15px; }
+.connection-row { display: grid; grid-template-columns: minmax(130px, .8fr) minmax(0, 1.4fr); gap: 10px; align-items: baseline; padding: 7px 0; border-top: 1px solid var(--line); font-size: 13px; }
+.connection-row b { font-weight: 600; }
+.connection-ok { color: #187346; }
+.connection-wait { color: var(--sub); }
+.connection-failed, .connection-message { color: var(--danger); }
+.connection-message { margin: 9px 0; overflow-wrap: anywhere; }
+.connection-overview .act { margin-top: 8px; }
+@media (max-width: 560px) { .connection-row { grid-template-columns: 1fr; gap: 2px; } }
+:root[data-theme="dark"] .connection-overview { background: var(--surface); border-color: var(--stroke); }
+:root[data-theme="dark"] .connection-ok { color: var(--success); }
+
 :root[data-theme="dark"] :is(.system-details-header, .system-hero, .system-disk) { border-color: var(--line); }
 :root[data-theme="dark"] :is(.system-details-eyebrow, .system-details-subtitle, .system-hero p, .system-grid article span, .system-storage h2) { color: var(--sub); }
 :root[data-theme="dark"] :is(.system-grid article small, .system-disk small, .system-details-note) { color: var(--muted); }

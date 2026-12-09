@@ -18,7 +18,7 @@ type Peer = { trusted?: boolean; details?: SystemDetailsData; name: string; plat
 type DiscoveredCandidate = { address: string; pin: string; trusted: boolean };
 type ShareRole = "supplier" | "receiver";
 type PeerProfile = Pick<Peer, "pin" | "name" | "platform"> & { details: SystemDetailsData };
-type SharingStatus = { peerProfile?: PeerProfile | null; connected: boolean; mode: "direct" | "localShares" | "peerShares"; request: null | { id: string; role: ShareRole }; awaitingApproval: boolean; lastError: string | null; supplierAvailable: boolean; supplierUnavailableReason: string | null; restoring: boolean; rollbackError: string | null };
+type SharingStatus = { peerProfile?: PeerProfile | null; connected: boolean; mode: "direct" | "localShares" | "peerShares"; request: null | { id: string; role: ShareRole }; awaitingApproval: boolean; lastError: string | null; supplierAvailable: boolean; supplierUnavailableReason: string | null; restoring: boolean; rollbackError: string | null; peerPin?: string | null; interface?: string | null; listening?: boolean; connectionAttempts?: number; lastConnectedAt?: number | null; attemptId?: string | null };
 const emptySharingStatus: SharingStatus = { connected: false, mode: "direct", request: null, awaitingApproval: false, lastError: null, supplierAvailable: false, supplierUnavailableReason: null, restoring: false, rollbackError: null };
 const icon = (name: string) => <svg className="ic" aria-hidden="true"><use href={`#${name}`} /></svg>;
 const platformIcon = (os?: string) => icon(os === "linux" ? "linux" : "mac");
@@ -30,18 +30,48 @@ function localIPv4(addresses: string[]) {
 function peerIP(peer: Peer) {
   return peer.details?.usbIpv4 || (peer.details ? "暂无 IPv4" : "正在获取 IPv4…");
 }
-function SharingControls({ peer, interfaceName, localIP, setPeer }: { peer?: Peer; interfaceName: string; localIP?: string; setPeer: (peer?: Peer) => void }) {
+type ConnectionStageEvent = {
+  attemptId: string;
+  seq: number;
+  stage: string;
+  outcome: string;
+  retryable: boolean;
+  localPin?: string | null;
+  localEndpoint?: string | null;
+  peerEndpoint?: string | null;
+  elapsedMs?: number;
+  timestampUnixMs?: number;
+  interface: string | null;
+  peerPin: string | null;
+  message: string | null;
+};
+
+const stageLabels: Record<string, string> = {
+  link_ready: "USB 链路已就绪",
+  discovery_started: "正在自动发现对端",
+  peer_discovered: "已发现对端",
+  pairing_started: "正在建立 TLS 配对",
+  pairing_authenticated: "TLS 配对已完成，正在验证身份",
+  approval_required: "等待核对并批准安全码",
+  approval_completed: "安全码已批准",
+  trust_saved: "设备身份已保存",
+  sharing_starting: "正在建立共享 TLS 通道",
+  sharing_connected: "共享 TLS 通道已连接",
+  retrying: "共享通道正在重连",
+  failed: "连接失败",
+  cancelled: "连接已取消",
+};
+
+function SharingControls({ peer, localIP, status, statusError, refreshStatus }: {
+  peer?: Peer;
+  localIP?: string;
+  status: SharingStatus;
+  statusError: string;
+  refreshStatus: () => void;
+}) {
   const language = useLanguage();
-  const [status, setStatus] = useState<SharingStatus>(emptySharingStatus);
-  const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [refreshKey, setRefreshKey] = useState(0); const revision = useRef(0);
-  useEffect(() => { let active = true; let timer: ReturnType<typeof setTimeout>; const refresh = async () => { const started = revision.current; try { const current = await invoke<SharingStatus>("sharing_status"); if (active && started === revision.current) { setStatus(current); setError(""); } } catch (reason) { if (active && started === revision.current) setError(String(reason)); } finally { if (active) timer = setTimeout(refresh, 1500); } }; void refresh(); return () => { active = false; clearTimeout(timer); }; }, [interfaceName, peer, refreshKey]);
-  useEffect(() => {
-    const profile = status.peerProfile;
-    if (!status.connected || !profile || !peer || profile.pin !== peer.pin) return;
-    if (profile.name === peer.name && profile.platform === peer.platform && JSON.stringify(profile.details) === JSON.stringify(peer.details)) return;
-    setPeer({ ...peer, ...profile });
-  }, [status, peer, setPeer]);
-  async function run(command: string, args: Record<string, unknown>) { if (busy) return; revision.current++; setBusy(true); setError(""); try { await invoke(command, args); } catch (reason) { setError(String(reason)); } finally { revision.current++; setRefreshKey((key) => key + 1); setBusy(false); } }
+  const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const revision = useRef(0);
+  async function run(command: string, args: Record<string, unknown>) { if (busy) return; revision.current++; setBusy(true); setError(""); try { await invoke(command, args); } catch (reason) { setError(String(reason)); } finally { revision.current++; refreshStatus(); setBusy(false); } }
   const request = status.request; const recovering = status.restoring || Boolean(status.rollbackError); const awaitingDecision = status.connected && status.mode === "direct" && !recovering;
   const mode = status.rollbackError ? "网络恢复失败" : status.restoring ? "正在恢复网络" : status.mode === "localShares" ? "本机正在向对端供网" : status.mode === "peerShares" ? "正在接收对端网络" : "仅 USB 直连";
   if (!peer && !request && !recovering) return null;
@@ -52,34 +82,172 @@ function SharingControls({ peer, interfaceName, localIP, setPeer }: { peer?: Pee
        <span className="wire share-wire">{status.mode === "direct" ? "USB 直连" : "USB 供网"}</span>
        <div className="end share-end"><span className="devicon">{icon("computer")}</span><div><b>{status.mode === "peerShares" ? "本机" : peer.name}</b><small>{status.mode === "direct" ? "对端" : "接收端"}</small><small>{status.mode === "peerShares" ? localIP : peerIP(peer)}</small></div></div>
      </div>}
-     {!peer && !request && !recovering ? <p>先连接 USB 对端，再协同切换供网模式。</p> : null}
      {peer && status.connected && !request && !recovering && <div className="choices share-actions"><button className="act primary" type="button" disabled={busy || !status.supplierAvailable} title={status.supplierUnavailableReason ?? undefined} onClick={() => void run("sharing_request", { role: "supplier" })}>由本机供网</button><button className="act" type="button" disabled={busy} onClick={() => void run("sharing_request", { role: "receiver" })}>由对端供网</button></div>}
      {!status.supplierAvailable && status.supplierUnavailableReason && <p className="notice">{status.supplierUnavailableReason}</p>}
      {request && <div className="notice" role={status.awaitingApproval ? "alert" : "status"}>{awaitingDecision && <p>{status.awaitingApproval ? `对端请求：${request.role === "supplier" ? "由本机供网" : "由对端供网"}。批准后两端网络设置会协同切换。` : `正在请求：${request.role === "supplier" ? "由本机供网" : "由对端供网"}。等待对端确认…`}</p>}{!status.connected && <p role="alert">协同连接已断开；后端正在处理网络恢复，请勿拔线。</p>}
        {awaitingDecision && status.awaitingApproval && <div className="choices"><button className="act primary" type="button" disabled={busy || !status.connected || (!status.supplierAvailable && request.role === "supplier")} onClick={() => void run("sharing_approve", { id: request.id, role: request.role, approved: true })}>批准</button><button className="act" type="button" disabled={busy || !status.connected} onClick={() => void run("sharing_approve", { id: request.id, role: request.role, approved: false })}>拒绝</button></div>}
        {(!status.restoring || status.rollbackError) && <button className="act" type="button" disabled={busy || (!status.connected && !status.rollbackError)} onClick={() => void run("sharing_cancel", { id: request.id })}>{status.rollbackError ? "重试恢复" : status.mode === "direct" ? "取消申请" : "取消共享"}</button>}</div>}
-     {status.rollbackError && <p className="notice" role="alert">{translate("网络恢复失败：", language)}{status.rollbackError}{translate("。请重试恢复，暂不要拔线或退出应用。", language)}</p>}{status.lastError && <p role="alert">{translate("协同供网失败：", language)}{status.lastError}</p>}{error && <p role="alert">{error}</p>}
+     {status.rollbackError && <p className="notice" role="alert">{translate("网络恢复失败：", language)}{status.rollbackError}{translate("。请重试恢复，暂不要拔线或退出应用。", language)}</p>}{status.lastError && <p role="alert">{translate("协同供网失败：", language)}{status.lastError}</p>}{statusError && <p role="alert">{statusError}</p>}{error && <p role="alert">{error}</p>}
    </section></Localize>;
 }
 function canReconnect(status: SharingStatus) { return !status.connected && status.mode === "direct" && !status.request && !status.restoring && !status.rollbackError; }
-function PairingForm({ addresses, interfaceName, peer, setPeer }: { addresses: string[]; interfaceName: string; peer?: Peer; setPeer: (peer?: Peer) => void }) {
+function PairingForm({ addresses, interfaceName, peer, setPeer }: { addresses: string[]; interfaceName: string; peer?: Peer; setPeer: React.Dispatch<React.SetStateAction<Peer | undefined>> }) {
   const language = useLanguage();
   const [candidates, setCandidates] = useState<DiscoveredCandidate[]>([]); const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [scanError, setScanError] = useState(""); const [comparisonCode, setComparisonCode] = useState("");
+  const [connectionEvent, setConnectionEvent] = useState<ConnectionStageEvent>(); const [phaseSince, setPhaseSince] = useState<number>(); const [clock, setClock] = useState(Date.now());
+  const [sharingStatus, setSharingStatus] = useState<SharingStatus>(emptySharingStatus); const [sharingStatusError, setSharingStatusError] = useState(""); const [statusRefresh, setStatusRefresh] = useState(0);
   const preferredPin = useRef<string | undefined>(undefined); const reconnectAfter = useRef(0); const inFlight = useRef(false); const mounted = useRef(true); const localV6 = linkLocalV6(addresses);
+  const currentAttempt = useRef({ id: "", seq: -1 }); const retiredAttempts = useRef(new Set<string>()); const operationOpen = useRef(false); const operationPeerPin = useRef<string | undefined>(undefined); const autoReconnectPaused = useRef(false); const wasConnected = useRef(false); const generation = useRef(0); const latestStatus = useRef(sharingStatus); latestStatus.current = sharingStatus;
   useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const refreshSharingStatus = () => setStatusRefresh(value => value + 1);
+  useEffect(() => {
+    let active = true; let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      try { const current = await invoke<SharingStatus>("sharing_status"); if (active) { setSharingStatus(current); setSharingStatusError(""); if (current.connected) wasConnected.current = true; } }
+      catch (reason) { if (active) setSharingStatusError(String(reason)); }
+      finally { if (active) timer = setTimeout(refresh, 1000); }
+    };
+    void refresh(); return () => { active = false; clearTimeout(timer); };
+  }, [interfaceName, statusRefresh]);
+  useEffect(() => {
+    const profile = sharingStatus.peerProfile;
+    if (!profile || !sharingStatus.peerPin) return;
+    const details = profile.details;
+    setPeer((previous: Peer | undefined) => ({
+      ...previous,
+      ...profile,
+      details,
+      address: candidates.find(candidate => candidate.pin === sharingStatus.peerPin)?.address ?? previous?.address ?? "",
+      trusted: true,
+    }));
+    preferredPin.current = sharingStatus.peerPin;
+  }, [sharingStatus.peerProfile, sharingStatus.peerPin, candidates]);
+  useEffect(() => {
+    let active = true;
+    void invoke<Peer | null>("cached_peer_profile").then(profile => {
+      if (active && profile?.pin) setPeer(profile);
+    }).catch(reason => { if (active) setError(String(reason)); });
+    return () => { active = false; };
+  }, [interfaceName]);
+  useEffect(() => {
+    const profile = sharingStatus.peerProfile;
+    if (!sharingStatus.connected || !profile) return;
+    if (!peer || profile.pin !== peer.pin) {
+      setPeer({ ...profile, details: profile.details, address: candidates.find(candidate => candidate.pin === profile.pin)?.address ?? "", trusted: true });
+      preferredPin.current = profile.pin;
+      return;
+    }
+    if (profile.name !== peer.name || profile.platform !== peer.platform || JSON.stringify(profile.details) !== JSON.stringify(peer.details)) setPeer({ ...peer, ...profile });
+  }, [sharingStatus.connected, sharingStatus.peerProfile, candidates]);
+  useEffect(() => {
+    let active = true; let unlisten: (() => void) | undefined;
+    void listen<ConnectionStageEvent>("connection-stage", ({ payload }) => {
+      if (!active || !payload || typeof payload.attemptId !== "string" || !Number.isSafeInteger(payload.seq) || typeof payload.stage !== "string" || typeof payload.outcome !== "string") return;
+      if (payload.interface && payload.interface !== interfaceName) return;
+      if (latestStatus.current.interface && latestStatus.current.interface !== interfaceName && payload.attemptId === latestStatus.current.attemptId) return;
+      if (operationPeerPin.current && payload.peerPin && payload.peerPin.toLowerCase() !== operationPeerPin.current.toLowerCase()) return;
+      const current = currentAttempt.current;
+      const statusAttempt = latestStatus.current.attemptId;
+      const isPairingLifecycle = ["pairing_started", "approval_required", "approval_completed", "trust_saved", "sharing_starting", "sharing_connected", "retrying", "failed"].includes(payload.stage);
+      if (isPairingLifecycle) {
+        const isSharingLifecycle = payload.attemptId === statusAttempt && ["sharing_starting", "sharing_connected", "retrying", "failed"].includes(payload.stage);
+        if (current.id && payload.attemptId !== current.id && !isSharingLifecycle) return;
+        if (current.id && payload.attemptId === current.id && payload.seq <= current.seq) return;
+        if (current.id && isSharingLifecycle && payload.attemptId !== current.id) currentAttempt.current = { id: payload.attemptId, seq: current.seq };
+        if (!current.id && !operationOpen.current && !isSharingLifecycle) return;
+        if (!current.id) currentAttempt.current = { id: payload.attemptId, seq: -1 };
+      } else {
+        if (current.id && current.id !== payload.attemptId && operationOpen.current) return;
+        if (current.id === payload.attemptId && payload.seq <= current.seq) return;
+        if (retiredAttempts.current.has(payload.attemptId)) return;
+        currentAttempt.current = { id: payload.attemptId, seq: -1 };
+      }
+      currentAttempt.current.seq = payload.seq;
+      setConnectionEvent(payload);
+      setPhaseSince(Date.now());
+      if ((payload.stage === "failed" || payload.outcome === "failed" || payload.outcome === "cancelled") && !payload.retryable && isPairingLifecycle && payload.stage !== "retrying") autoReconnectPaused.current = true;
+      if (payload.stage === "sharing_connected" && payload.outcome === "succeeded") { autoReconnectPaused.current = false; }
+    }).then(dispose => { if (active) unlisten = dispose; else dispose(); }, reason => { if (active) setError(String(reason)); });
+    return () => { active = false; unlisten?.(); };
+  }, [interfaceName, sharingStatus.attemptId]);
   useEffect(() => { if (comparisonCode) void invoke("pairing_sas_displayed").catch(() => {}); }, [comparisonCode]);
-  useEffect(() => { let active = true; let unlisten: (() => void) | undefined; void listen<string>("pairing-comparison-code", (event) => { if (active && inFlight.current) setComparisonCode(event.payload); }).then((dispose) => { if (active) unlisten = dispose; else dispose(); }, (reason) => { if (active) setError(String(reason)); }); return () => { active = false; unlisten?.(); }; }, []);
-  async function pair(candidate: DiscoveredCandidate, automatic = false) { if (!localV6 || inFlight.current) return; inFlight.current = true; setBusy(true); setError(""); try { const myPin = await invoke<string>("pairing_pin"); if (!mounted.current) return; const listenFirst = myPin.localeCompare(candidate.pin) > 0; const paired = await invoke<Peer>("pair_peer", { interface: interfaceName, local: localV6, remote: candidate.address, pin: candidate.pin, listen: listenFirst, trustedOnly: automatic || candidate.trusted }); if (!mounted.current) return; preferredPin.current = paired.pin; setPeer(paired); } catch (reason) { if (mounted.current) setError(String(reason)); } finally { reconnectAfter.current = Date.now() + 5000; inFlight.current = false; setBusy(false); } }
-  useEffect(() => { if (!localV6) { setCandidates([]); setPeer(undefined); return; } let active = true; let timer: ReturnType<typeof setTimeout>; const scan = async () => { try { const peers = await invoke<DiscoveredCandidate[]>("discover_peers", { interface: interfaceName, local: localV6 }); if (active) { setCandidates(peers); setScanError(""); const trusted = peers.filter((candidate) => candidate.trusted); const candidate = preferredPin.current ? trusted.find((item) => item.pin === preferredPin.current) : trusted.length === 1 ? trusted[0] : undefined; if (candidate && !inFlight.current && Date.now() >= reconnectAfter.current) { const status = await invoke<SharingStatus>("sharing_status"); if (active && !inFlight.current && Date.now() >= reconnectAfter.current && canReconnect(status)) void pair(candidate, true); } } } catch (reason) { if (active) setScanError(String(reason)); } if (active) timer = setTimeout(scan, 3000); }; void scan(); return () => { active = false; clearTimeout(timer); }; }, [interfaceName, localV6]);
-  async function approve(approved: boolean) { try { await invoke("approve_pairing", { approved }); setComparisonCode(""); if (!approved) setError("已拒绝此次配对，未保存信任。"); } catch (reason) { setError(String(reason)); } }
+  useEffect(() => { let active = true; let unlisten: (() => void) | undefined; void listen<string>("pairing-comparison-code", (event) => { if (active && inFlight.current) { setComparisonCode(event.payload); setPhaseSince(Date.now()); } }).then((dispose) => { if (active) unlisten = dispose; else dispose(); }, (reason) => { if (active) setError(String(reason)); }); return () => { active = false; unlisten?.(); }; }, []);
+  useEffect(() => { const timer = setInterval(() => setClock(Date.now()), 1000); return () => clearInterval(timer); }, []);
+  useEffect(() => {
+    if (!localV6) return;
+    let active = true; let timer: ReturnType<typeof setTimeout>;
+    const scan = async () => {
+      try {
+        const peers = await invoke<DiscoveredCandidate[]>("discover_peers", { interface: interfaceName, local: localV6 });
+        if (active) {
+          setCandidates(peers); setScanError("");
+          const trusted = peers.filter(candidate => candidate.trusted);
+          const candidate = preferredPin.current ? trusted.find(item => item.pin === preferredPin.current) : trusted.length === 1 ? trusted[0] : undefined;
+          if (candidate && !sharingStatus.connected && !autoReconnectPaused.current && !inFlight.current && Date.now() >= reconnectAfter.current) {
+            const status = await invoke<SharingStatus>("sharing_status");
+            if (active && !sharingStatus.connected && !autoReconnectPaused.current && !inFlight.current && Date.now() >= reconnectAfter.current && canReconnect(status)) void pair(candidate, true);
+          }
+        }
+      } catch (reason) { if (active) setScanError(String(reason)); }
+      if (active) timer = setTimeout(scan, 3000);
+    };
+    void scan(); return () => { active = false; clearTimeout(timer); };
+  }, [interfaceName, localV6]);
+  async function pair(candidate: DiscoveredCandidate, automatic = false) {
+    if (!localV6 || inFlight.current) return;
+    inFlight.current = true; setBusy(true); setError(""); setComparisonCode(""); autoReconnectPaused.current = false; operationPeerPin.current = candidate.pin; operationOpen.current = true; generation.current += 1;
+    if (currentAttempt.current.id) retiredAttempts.current.add(currentAttempt.current.id);
+    currentAttempt.current = { id: "", seq: -1 }; setConnectionEvent(undefined); setPhaseSince(Date.now());
+    const thisGeneration = generation.current;
+    try {
+      const myPin = await invoke<string>("pairing_pin"); if (!mounted.current || thisGeneration !== generation.current) return;
+      const listenFirst = myPin.localeCompare(candidate.pin) > 0;
+      const paired = await invoke<Peer>("pair_peer", { interface: interfaceName, local: localV6, remote: candidate.address, pin: candidate.pin, listen: listenFirst, trustedOnly: automatic || candidate.trusted });
+      if (!mounted.current || thisGeneration !== generation.current) return;
+      preferredPin.current = paired.pin; setPeer(paired); refreshSharingStatus();
+    } catch (reason) { if (mounted.current) { setError(String(reason)); autoReconnectPaused.current = true; } }
+    finally { if (thisGeneration === generation.current) { operationOpen.current = false; reconnectAfter.current = Date.now() + 5000; inFlight.current = false; setBusy(false); refreshSharingStatus(); } }
+  }
+  async function approve(approved: boolean) { try { await invoke("approve_pairing", { approved }); setComparisonCode(""); setPhaseSince(Date.now()); if (!approved) setError("已拒绝此次配对，未保存信任。"); } catch (reason) { setError(String(reason)); } }
+  async function retryConnection() {
+    const targetPin = peer?.pin ?? connectionEvent?.peerPin ?? preferredPin.current;
+    let available = candidates;
+    let candidate = available.find(item => item.trusted && (!targetPin || item.pin.toLowerCase() === targetPin.toLowerCase()));
+    if (!candidate) {
+      try { available = await invoke<DiscoveredCandidate[]>("discover_peers", { interface: interfaceName, local: localV6 }); setCandidates(available); }
+      catch (reason) { setError(String(reason)); return; }
+      candidate = available.find(item => item.trusted && (!targetPin || item.pin.toLowerCase() === targetPin.toLowerCase()));
+    }
+    if (!candidate) { setError("尚未发现匹配的可信设备，请确认 USB 链路后重试。"); return; }
+    void pair(candidate, true);
+  }
   const local = localIPv4(addresses) || localV6;
-  return <Localize><><div className="path"><span>{icon("usb")}</span><div><b>{localV6 ? "USB 接口" : "等待 USB 链路"}</b><small>{interfaceName || "自动选择接口"}{local ? ` · ${local}` : ""}</small></div></div>
-    <div className={`peer ${peer ? "active" : ""}`}><span className="devicon">{platformIcon(peer?.platform)}</span><div className="device-meta"><b>{peer?.name ?? "发现设备"}</b><small>{peer ? `${platforms[peer.platform] || peer.platform || "USB"} · ${peerIP(peer)}` : localV6 ? (scanError ? <>{translate("自动发现失败：", language)}{scanError}</> : candidates.length ? "发现 USB 对端" : "正在持续扫描 USB 对端…") : "等待 USB 链路 IPv6 地址"}</small></div></div>
-    {!peer && candidates.map((candidate) => <div className="device-row" key={candidate.pin}><span>{candidate.address} · {candidate.trusted ? "已配对" : "新设备"}</span><button className={`tool ${candidate.trusted ? "candidate-connect" : "candidate-pair"}`} type="button" disabled={busy} onClick={() => void pair(candidate)}>{candidate.trusted ? "连接" : "配对"}</button></div>)}
-    {busy && <p role="status">正在建立安全连接…</p>}
+  const linkReady = Boolean(localV6 && addresses.length);
+  const shareFailed = Boolean(sharingStatus.lastError || (connectionEvent?.stage === "failed" && !connectionEvent.retryable));
+  const shareConnected = sharingStatus.connected;
+  const shareReconnecting = !shareConnected && (connectionEvent?.stage === "retrying" || wasConnected.current || Boolean(connectionEvent?.stage === "sharing_starting" && connectionEvent.outcome === "retrying"));
+  const shareConnecting = !shareConnected && !shareFailed && !shareReconnecting && (busy || Boolean(peer && (connectionEvent?.stage === "sharing_starting" || connectionEvent?.stage === "trust_saved")));
+  const shareLabel = shareConnected ? "共享 TLS 已连接" : shareFailed ? "共享 TLS 连接失败" : shareReconnecting ? "共享 TLS 重连中" : shareConnecting ? "正在建立共享 TLS" : "共享通道未连接";
+  const eventLabel = connectionEvent ? stageLabels[connectionEvent.stage] ?? connectionEvent.message ?? "连接处理中" : busy ? (comparisonCode ? "等待核对并批准安全码" : "正在建立 TLS 配对") : peer ? "身份已配对" : "尚未开始 TLS 配对";
+  const elapsed = phaseSince === undefined ? "" : `${Math.floor(Math.max(0, clock - phaseSince) / 60000).toString().padStart(2, "0")}:${(Math.floor(Math.max(0, clock - phaseSince) / 1000) % 60).toString().padStart(2, "0")}`;
+  const retryAvailable = !shareConnected && (Boolean(sharingStatus.lastError) || Boolean(connectionEvent?.retryable && (connectionEvent.stage === "failed" || connectionEvent.outcome === "failed")));
+  const discoveredText = scanError ? "自动发现失败" : candidates.length ? "已发现 USB 对端" : localV6 ? "正在自动发现对端" : "等待 USB 链路";
+  const activeMessage = connectionEvent?.stage === "failed" ? connectionEvent.message : sharingStatus.lastError;
+  return <Localize><>
+    <div className="path"><span>{icon("usb")}</span><div><b>{localV6 ? "USB 接口" : "等待 USB 链路"}</b><small>{interfaceName || "自动选择接口"}{local ? ` · ${local}` : ""}</small></div></div>
+    <div className={`peer ${peer && shareConnected ? "active" : ""}`}><span className="devicon">{platformIcon(peer?.platform)}</span><div className="device-meta"><b>{peer?.name ?? "发现设备"}</b><small>{peer ? `${platforms[peer.platform] || peer.platform || "USB"} · ${peerIP(peer)}` : scanError ? <>{translate("自动发现失败：", language)}{scanError}</> : candidates.length ? "发现 USB 对端" : localV6 ? "正在持续扫描 USB 对端…" : "等待 USB 链路 IPv6 地址"}</small></div></div>
+    <section className="connection-overview" aria-label="设备连接状态"><h3>连接状态</h3>
+      <div className="connection-row"><b>USB 本机链路</b><span className={linkReady ? "connection-ok" : "connection-wait"}>{linkReady ? "USB 链路已就绪" : "等待 USB 链路和 IPv6 地址"}</span></div>
+      <div className="connection-row"><b>自动发现</b><span className={candidates.length ? "connection-ok" : scanError ? "connection-failed" : "connection-wait"}>{discoveredText}</span></div>
+      <div className="connection-row"><b>TLS 配对与身份验证</b><span className={connectionEvent?.stage === "failed" ? "connection-failed" : busy || connectionEvent ? "connection-wait" : ""}>{translate(eventLabel, language)}{elapsed && (busy || connectionEvent) ? ` · ${translate("已耗时", language)} ${elapsed}` : ""}</span></div>
+      <div className="connection-row"><b>共享 TLS 通道</b><span className={shareConnected ? "connection-ok" : shareFailed ? "connection-failed" : "connection-wait"}>{translate(shareLabel, language)}</span></div>
+      {activeMessage && <p className="connection-message" role="alert">{activeMessage}</p>}
+      {retryAvailable && <button className="act" type="button" onClick={() => void retryConnection()}>重试连接</button>}
+    </section>
+    {!peer && candidates.map(candidate => <div className="device-row" key={candidate.pin}><span>{candidate.address} · {candidate.trusted ? "已配对" : "新设备"}</span><button className={`tool ${candidate.trusted ? "candidate-connect" : "candidate-pair"}`} type="button" disabled={busy} onClick={() => void pair(candidate)}>{candidate.trusted ? "连接" : "配对"}</button></div>)}
     {comparisonCode && <section className="pair-code" role="alertdialog" aria-label="确认配对验证码"><h3>核对两台设备显示的六位数字</h3><strong>{comparisonCode}</strong><p>只有两端显示完全一致时才批准；不一致请拒绝。</p><div className="choices"><button className="act primary" type="button" onClick={() => void approve(true)}>一致，批准</button><button className="act" type="button" onClick={() => void approve(false)}>不一致，拒绝</button></div></section>}
     {error && <p className="notice" role="alert">{error}</p>}
-    <SharingControls key={peer?.pin} peer={peer} interfaceName={interfaceName} localIP={local} setPeer={setPeer} />
+    <SharingControls peer={peer} localIP={local} status={sharingStatus} statusError={sharingStatusError} refreshStatus={refreshSharingStatus} />
   </></Localize>;
 }
 const languageStorageKey = "linekin.language";
@@ -109,7 +277,15 @@ function App() {
 type Page = "home" | "settings" | "interfaces" | "diagnostics" | "device" | "peer" | "about";
 function AppContent({ language, setLanguage }: { language: Language; setLanguage: (language: Language) => void }) {
   const { theme, setTheme } = useTheme();
-  const [manualInterface, setManualInterface] = useState(""); const [interfaceInput, setInterfaceInput] = useState(""); const [interfaces, setInterfaces] = useState<string[]>([]); const [refreshKey, setRefreshKey] = useState(0); const [interfaceError, setInterfaceError] = useState(""); const [link, setLink] = useState<UsbLink | null>(); const [linkFailed, setLinkFailed] = useState(false); const [resetting, setResetting] = useState(false); const [resetMessage, setResetMessage] = useState(""); const [device, setDevice] = useState<DeviceStatus>(); const [failed, setFailed] = useState(false); const [peer, setPeer] = useState<Peer>(); const [page, setPage] = useState<Page>("home"); const [collapsed, setCollapsed] = useState(false);
+  const [peer, setPeer] = useState<Peer>();
+  useEffect(() => {
+    let active = true;
+    void invoke<Peer | null>("cached_peer_profile").then(profile => {
+      if (active && profile?.pin) setPeer(profile);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, []);
+  const [manualInterface, setManualInterface] = useState(""); const [interfaceInput, setInterfaceInput] = useState(""); const [interfaces, setInterfaces] = useState<string[]>([]); const [refreshKey, setRefreshKey] = useState(0); const [interfaceError, setInterfaceError] = useState(""); const [link, setLink] = useState<UsbLink | null>(); const [linkFailed, setLinkFailed] = useState(false); const [resetting, setResetting] = useState(false); const [resetMessage, setResetMessage] = useState(""); const [device, setDevice] = useState<DeviceStatus>(); const [failed, setFailed] = useState(false); const [page, setPage] = useState<Page>("home"); const [collapsed, setCollapsed] = useState(false);
   const [autostart, setAutostart] = useState(false); const [autostartError, setAutostartError] = useState(""); const [autostartSaving, setAutostartSaving] = useState(false);
   useEffect(() => { void invoke<boolean>("autostart_enabled").then(setAutostart).catch((error) => setAutostartError(String(error))); }, []);
   async function updateAutostart(enabled: boolean) {
@@ -142,7 +318,7 @@ function AppContent({ language, setLanguage }: { language: Language; setLanguage
   const interfaceName = manualInterface || link?.interface || "";
   useEffect(() => { let active = true; let timer: ReturnType<typeof setTimeout>; async function refresh() { try { if (manualInterface) { const status = await invoke<UsbLink | null>("usb_link", { interface: manualInterface }); if (active) setLink(status); } else { const names = await invoke<string[]>("usb_interfaces"); if (!active) return; setInterfaces(names); const links = await Promise.all(names.map((name) => invoke<UsbLink | null>("usb_link", { interface: name }))); if (active) setLink(current => selectUsbLink(links, current?.interface)); } if (active) { setLinkFailed(false); setInterfaceError(""); } } catch (reason) { if (active) { setLinkFailed(true); setInterfaceError(String(reason)); } } finally { if (active) timer = setTimeout(refresh, 2500); } } void refresh(); return () => { active = false; clearTimeout(timer); }; }, [manualInterface, refreshKey]);
   useEffect(() => { let active = true; invoke<DeviceStatus>("device_status").then((status) => { if (active) setDevice(status); }, () => { if (active) setFailed(true); }); return () => { active = false; }; }, []);
-  function chooseInterface(name: string) { setManualInterface(name); setInterfaceInput(name); setLink(undefined); setLinkFailed(false); setResetMessage(""); setPeer(undefined); setRefreshKey((key) => key + 1); }
+  function chooseInterface(name: string) { setManualInterface(name); setInterfaceInput(name); setLink(undefined); setLinkFailed(false); setResetMessage(""); setPeer(undefined); void invoke("clear_cached_peer_profile").catch(() => {}); setRefreshKey((key) => key + 1); }
   async function restoreNetwork() { setResetting(true); setResetMessage(""); try { await invoke("linux_network_mode", { interface: interfaceName, mode: "restore" }); setResetMessage("已请求恢复 Linekin 管理前的 USB 网络配置。"); } catch (reason) { setResetMessage(`恢复原配置失败：${String(reason)}`); } finally { setResetting(false); } }
   const addresses = !linkFailed && link?.active && link.interface === interfaceName ? link.addresses : [];
   const [baselineError, setBaselineError] = useState("");
