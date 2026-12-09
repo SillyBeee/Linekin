@@ -17,6 +17,10 @@ export default function WindowChrome() {
     }
   };
 
+  if (navigator.platform.startsWith("Mac")) {
+    return <div className="mac-titlebar-drag" data-tauri-drag-region />;
+  }
+
   return <Localize><header className="window-chrome" aria-label="窗口控制">
     <div className="window-controls">
       <button className="window-close" title="关闭窗口" aria-label="关闭窗口" onClick={() => void run(() => getCurrentWindow().close())}><span>×</span></button>

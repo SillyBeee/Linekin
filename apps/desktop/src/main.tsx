@@ -3,9 +3,12 @@ import { listen } from "@tauri-apps/api/event";
 import { StrictMode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
+import "./home-layout.css";
 import WindowChrome from "./WindowChrome";
 import SystemDetails, { type SystemDetailsData } from "./SystemDetails";
 import SystemMark from "./SystemMark";
+import "./diagnostics-layout.css";
+import AboutPage from "./AboutPage";
 import { LanguageProvider, Localize, ThemeProvider, useTheme, translate, useLanguage, type Language } from "./i18n";
 import { linkLocalV6, selectUsbLink, type UsbLink } from "./usbLink";
 import { initialTheme, resolveTheme, themeStorageKey, type ThemePreference } from "./theme";
@@ -21,7 +24,6 @@ type PeerProfile = Pick<Peer, "pin" | "name" | "platform"> & { details: SystemDe
 type SharingStatus = { peerProfile?: PeerProfile | null; connected: boolean; mode: "direct" | "localShares" | "peerShares"; request: null | { id: string; role: ShareRole }; awaitingApproval: boolean; lastError: string | null; supplierAvailable: boolean; supplierUnavailableReason: string | null; restoring: boolean; rollbackError: string | null; peerPin?: string | null; interface?: string | null; listening?: boolean; connectionAttempts?: number; lastConnectedAt?: number | null; attemptId?: string | null };
 const emptySharingStatus: SharingStatus = { connected: false, mode: "direct", request: null, awaitingApproval: false, lastError: null, supplierAvailable: false, supplierUnavailableReason: null, restoring: false, rollbackError: null };
 const icon = (name: string) => <svg className="ic" aria-hidden="true"><use href={`#${name}`} /></svg>;
-const platformIcon = (os?: string) => icon(os === "linux" ? "linux" : "mac");
 
 
 function localIPv4(addresses: string[]) {
@@ -62,9 +64,8 @@ const stageLabels: Record<string, string> = {
   cancelled: "连接已取消",
 };
 
-function SharingControls({ peer, localIP, status, statusError, refreshStatus }: {
+function SharingControls({ peer, status, statusError, refreshStatus }: {
   peer?: Peer;
-  localIP?: string;
   status: SharingStatus;
   statusError: string;
   refreshStatus: () => void;
@@ -77,11 +78,6 @@ function SharingControls({ peer, localIP, status, statusError, refreshStatus }: 
   if (!peer && !request && !recovering) return null;
   return <Localize><section className="focus share-panel" aria-label="协同网络共享"><div className="head share-heading"><h2>协同供网</h2><span className={`status ${status.connected ? "online" : "offline"}`}>{status.connected ? "安全连接已建立" : "等待连接"}</span></div>
      <p className="context share-mode">{peer?.name ?? "USB 对端"} · {mode}</p>
-     {peer && status.connected && <div className="direction share-direction" aria-label="供网方向">
-       <div className="end share-end"><span className="devicon">{icon("computer")}</span><div><b>{status.mode === "peerShares" ? peer.name : "本机"}</b><small>{status.mode === "direct" ? "本机" : "供网端"}</small><small>{status.mode === "peerShares" ? peerIP(peer) : localIP}</small></div></div>
-       <span className="wire share-wire">{status.mode === "direct" ? "USB 直连" : "USB 供网"}</span>
-       <div className="end share-end"><span className="devicon">{icon("computer")}</span><div><b>{status.mode === "peerShares" ? "本机" : peer.name}</b><small>{status.mode === "direct" ? "对端" : "接收端"}</small><small>{status.mode === "peerShares" ? localIP : peerIP(peer)}</small></div></div>
-     </div>}
      {peer && status.connected && !request && !recovering && <div className="choices share-actions"><button className="act primary" type="button" disabled={busy || !status.supplierAvailable} title={status.supplierUnavailableReason ?? undefined} onClick={() => void run("sharing_request", { role: "supplier" })}>由本机供网</button><button className="act" type="button" disabled={busy} onClick={() => void run("sharing_request", { role: "receiver" })}>由对端供网</button></div>}
      {!status.supplierAvailable && status.supplierUnavailableReason && <p className="notice">{status.supplierUnavailableReason}</p>}
      {request && <div className="notice" role={status.awaitingApproval ? "alert" : "status"}>{awaitingDecision && <p>{status.awaitingApproval ? `对端请求：${request.role === "supplier" ? "由本机供网" : "由对端供网"}。批准后两端网络设置会协同切换。` : `正在请求：${request.role === "supplier" ? "由本机供网" : "由对端供网"}。等待对端确认…`}</p>}{!status.connected && <p role="alert">协同连接已断开；后端正在处理网络恢复，请勿拔线。</p>}
@@ -91,7 +87,7 @@ function SharingControls({ peer, localIP, status, statusError, refreshStatus }: 
    </section></Localize>;
 }
 function canReconnect(status: SharingStatus) { return !status.connected && status.mode === "direct" && !status.request && !status.restoring && !status.rollbackError; }
-function PairingForm({ addresses, interfaceName, peer, setPeer }: { addresses: string[]; interfaceName: string; peer?: Peer; setPeer: React.Dispatch<React.SetStateAction<Peer | undefined>> }) {
+function PairingForm({ device, addresses, interfaceName, peer, setPeer }: { device?: DeviceStatus | null; addresses: string[]; interfaceName: string; peer?: Peer; setPeer: React.Dispatch<React.SetStateAction<Peer | undefined>> }) {
   const language = useLanguage();
   const [candidates, setCandidates] = useState<DiscoveredCandidate[]>([]); const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [scanError, setScanError] = useState(""); const [comparisonCode, setComparisonCode] = useState("");
   const [connectionEvent, setConnectionEvent] = useState<ConnectionStageEvent>(); const [phaseSince, setPhaseSince] = useState<number>(); const [clock, setClock] = useState(Date.now());
@@ -234,8 +230,12 @@ function PairingForm({ addresses, interfaceName, peer, setPeer }: { addresses: s
   const discoveredText = scanError ? "自动发现失败" : candidates.length ? "已发现 USB 对端" : localV6 ? "正在自动发现对端" : "等待 USB 链路";
   const activeMessage = connectionEvent?.stage === "failed" ? connectionEvent.message : sharingStatus.lastError;
   return <Localize><>
-    <div className="path"><span>{icon("usb")}</span><div><b>{localV6 ? "USB 接口" : "等待 USB 链路"}</b><small>{interfaceName || "自动选择接口"}{local ? ` · ${local}` : ""}</small></div></div>
-    <div className={`peer ${peer && shareConnected ? "active" : ""}`}><span className="devicon">{platformIcon(peer?.platform)}</span><div className="device-meta"><b>{peer?.name ?? "发现设备"}</b><small>{peer ? `${platforms[peer.platform] || peer.platform || "USB"} · ${peerIP(peer)}` : scanError ? <>{translate("自动发现失败：", language)}{scanError}</> : candidates.length ? "发现 USB 对端" : localV6 ? "正在持续扫描 USB 对端…" : "等待 USB 链路 IPv6 地址"}</small></div></div>
+    <section className="home-topology" aria-label="设备连接">
+      <div className="home-end"><span className="home-device-icon"><SystemMark os={device?.os ?? ""} distroId={device?.distroId} distroLike={device?.distroLike} /></span><small>本机</small><strong>{device?.hostname || translate("本机", language)}</strong><span>{localIPv4(addresses) ?? interfaceName}</span></div>
+      <div className="home-wire" data-active={linkReady}><span>{sharingStatus.mode === "localShares" ? "→" : sharingStatus.mode === "peerShares" ? "←" : icon("usb")}</span><small>{linkReady ? (sharingStatus.mode === "direct" ? "USB 直连" : "USB 供网") : "等待 USB 链路"}</small></div>
+      <div className="home-end"><span className="home-device-icon"><SystemMark os={peer?.platform ?? ""} distroId={peer?.details?.distroId} distroLike={peer?.details?.distroLike} /></span><small>对端</small><strong>{peer?.name ?? "发现设备"}</strong><span>{peer ? peerIP(peer) : discoveredText}</span></div>
+    </section>
+    <div className="home-panels">
     <section className="connection-overview" aria-label="设备连接状态"><h3>连接状态</h3>
       <div className="connection-row"><b>USB 本机链路</b><span className={linkReady ? "connection-ok" : "connection-wait"}>{linkReady ? "USB 链路已就绪" : "等待 USB 链路和 IPv6 地址"}</span></div>
       <div className="connection-row"><b>自动发现</b><span className={candidates.length ? "connection-ok" : scanError ? "connection-failed" : "connection-wait"}>{discoveredText}</span></div>
@@ -244,10 +244,12 @@ function PairingForm({ addresses, interfaceName, peer, setPeer }: { addresses: s
       {activeMessage && <p className="connection-message" role="alert">{activeMessage}</p>}
       {retryAvailable && <button className="act" type="button" onClick={() => void retryConnection()}>重试连接</button>}
     </section>
+    <SharingControls peer={peer} status={sharingStatus} statusError={sharingStatusError} refreshStatus={refreshSharingStatus} />
+    </div>
     {!peer && candidates.map(candidate => <div className="device-row" key={candidate.pin}><span>{candidate.address} · {candidate.trusted ? "已配对" : "新设备"}</span><button className={`tool ${candidate.trusted ? "candidate-connect" : "candidate-pair"}`} type="button" disabled={busy} onClick={() => void pair(candidate)}>{candidate.trusted ? "连接" : "配对"}</button></div>)}
     {comparisonCode && <section className="pair-code" role="alertdialog" aria-label="确认配对验证码"><h3>核对两台设备显示的六位数字</h3><strong>{comparisonCode}</strong><p>只有两端显示完全一致时才批准；不一致请拒绝。</p><div className="choices"><button className="act primary" type="button" onClick={() => void approve(true)}>一致，批准</button><button className="act" type="button" onClick={() => void approve(false)}>不一致，拒绝</button></div></section>}
     {error && <p className="notice" role="alert">{error}</p>}
-    <SharingControls peer={peer} localIP={local} status={sharingStatus} statusError={sharingStatusError} refreshStatus={refreshSharingStatus} />
+
   </></Localize>;
 }
 const languageStorageKey = "linekin.language";
@@ -343,9 +345,24 @@ function AppContent({ language, setLanguage }: { language: Language; setLanguage
     return () => { current = false; };
   }, [tapName, tapIndex, selectionPending, refreshKey]);
   const home = page === "home";
-  const inSettings = ["settings", "interfaces", "diagnostics"].includes(page);
+  const inSettings = ["settings", "interfaces", "diagnostics", "about"].includes(page);
   const [diagnostics, setDiagnostics] = useState<SharingStatus>();
+  const [discoveredOn, setDiscoveredOn] = useState("");
+  const discoveryScope = link?.active && !linkFailed ? `${interfaceName}/${link.tapIndex ?? ""}/${linkLocalV6(addresses) ?? ""}` : "";
+  useEffect(() => {
+    setDiscoveredOn("");
+    if (!discoveryScope) return;
+    let active = true;
+    const subscription = listen<ConnectionStageEvent>("connection-stage", ({ payload }) => {
+      if (!active || payload.interface !== interfaceName) return;
+      if (payload.stage === "peer_discovered" && payload.outcome === "succeeded") setDiscoveredOn(discoveryScope);
+      if (payload.stage === "discovery_started" && payload.message === "candidate_count=0") setDiscoveredOn("");
+    });
+    return () => { active = false; void subscription.then(stop => stop()).catch(console.error); };
+  }, [interfaceName, discoveryScope]);
+  const liveDiscovery = Boolean(discoveryScope && discoveredOn === discoveryScope);
   const [diagnosticError, setDiagnosticError] = useState("");
+  const liveSecure = Boolean(!diagnosticError && discoveryScope && diagnostics?.connected && diagnostics.interface === interfaceName);
   useEffect(() => {
     if (page !== "diagnostics") return;
     let active = true;
@@ -429,6 +446,15 @@ function AppContent({ language, setLanguage }: { language: Language; setLanguage
       {page === "diagnostics" && <div className="nav-page">
         <button className="act" onClick={() => setPage("settings")}>‹ 返回设置</button>
         <header className="page-heading"><h1>连接诊断</h1></header>
+        <div className="diag-columns">
+          <section className="diag-card"><h2>连接进度</h2>
+            <ol className="diag-steps">
+              <li data-ready={Boolean(!linkFailed && link?.active)}><b>USB 链路</b><span>{linkFailed ? "读取失败" : link?.active ? "USB 链路已就绪" : "等待 USB 链路"}</span></li>
+              <li data-ready={Boolean(liveDiscovery || liveSecure)}><b>设备发现</b><span>{liveDiscovery || liveSecure ? "已发现 USB 对端" : link?.active && !linkFailed ? "正在自动发现对端" : "等待 USB 链路"}</span></li>
+              <li data-ready={liveSecure}><b>共享 TLS 通道</b><span>{diagnosticError ? "读取失败" : liveSecure ? "共享 TLS 通道已连接" : link?.active && !linkFailed && diagnostics?.interface === interfaceName && (diagnostics?.connectionAttempts ?? 0) > 1 ? "共享 TLS 重连中" : "共享通道未连接"}</span></li>
+            </ol>
+          </section>
+          <section className="diag-card"><h2>接口信息</h2>
         <dl className="diagnostic-list">
           <dt>USB 接口</dt><dd>{interfaceName || "未选择"}</dd>
           <dt>链路后端</dt><dd>{!link || linkFailed ? "未确定" : link.userspaceTap ? "用户态 CDC-NCM（TAP）" : "原生 USB 网络接口"}</dd>
@@ -439,6 +465,8 @@ function AppContent({ language, setLanguage }: { language: Language; setLanguage
           <dt>安全连接</dt><dd>{diagnosticError ? "读取失败" : !diagnostics ? "读取中…" : diagnostics.connected ? "已建立" : "未建立"}</dd>
           <dt>供网状态</dt><dd>{!diagnostics?.connected ? "—" : {direct: "仅 USB 直连", localShares: "本机供网", peerShares: "对端供网"}[diagnostics.mode]}</dd>
         </dl>
+          </section>
+        </div>
         {baselineError && <button className="act" type="button" onClick={() => { setBaselineError(""); setRefreshKey(key => key + 1); }}>重试直连 IPv4 配置</button>}
         {[baselineError, interfaceError, diagnosticError, diagnostics?.lastError, diagnostics?.rollbackError].filter(Boolean).map((error, index) => <p key={index} className="notice" role="status">{error}</p>)}
       </div>}
@@ -451,15 +479,11 @@ function AppContent({ language, setLanguage }: { language: Language; setLanguage
       {interfaces.length > 0 && <div className="choices" aria-label="可用 USB 网卡">{interfaces.map((name) => <button className="act" key={name} type="button" disabled={resetting} onClick={() => chooseInterface(name)}>{name}</button>)}</div>}{device?.os === "linux" && <button className="act" type="button" disabled={resetting || !link || linkFailed} onClick={() => void restoreNetwork()}>恢复原配置</button>}{resetMessage && <p role="status" className="notice">{resetMessage}</p>}
     </section>
     </div>
-    <div className="nav-page" hidden={page !== "about"}>
-      <button className="act" onClick={() => setPage("settings")}>‹ 返回设置</button>
-      <header className="page-heading"><p>Linekin / 关于</p><h1>关于</h1></header>
-      <section className="focus" aria-label="应用信息"><h2>Linekin</h2><dl className="diagnostic-list"><dt>应用版本</dt><dd>{device?.version ?? "读取中…"}</dd><dt>平台</dt><dd>{device ? `${platforms[device.os] ?? device.os} · ${device.architecture}` : "读取中…"}</dd></dl></section>
-    </div>
+    {page === "about" && <AboutPage logo={brandLogo} version={device?.version} platform={device && `${platforms[device.os] ?? device.os} · ${device.architecture}`} onBack={() => setPage("settings")} />}
     <div className="nav-page" hidden={!home}>
       <header className="page-heading head"><div><p>Linekin / 主菜单</p><h1>连接</h1></div><button className="tool" aria-label="刷新连接状态" onClick={() => setRefreshKey(key => key + 1)}>{icon("refresh")}</button></header>
       {!manualInterface && link === null && interfaces.length > 1 && <p className="notice" role="status">检测到多个 USB 接口，无法确定对端所在链路。<button className="act" onClick={() => setPage("interfaces")}>选择连接接口</button></p>}
-      <section className="focus pairing-panel" aria-label="设备配对"><div className="head"><h2>设备与配对</h2><span className={`status ${peer ? "online" : "offline"}`}>{peer ? "可信设备" : "自动发现"}</span></div><PairingForm key={`${interfaceName}:${linkLocalV6(addresses) ?? "offline"}`} addresses={addresses} interfaceName={interfaceName} peer={peer} setPeer={setPeer} /></section>
+      <section className="focus pairing-panel" aria-label="设备配对"><div className="head"><h2>设备与配对</h2><span className={`status ${peer ? "online" : "offline"}`}>{peer ? "可信设备" : "自动发现"}</span></div><PairingForm device={device} key={`${interfaceName}:${linkLocalV6(addresses) ?? "offline"}`} addresses={addresses} interfaceName={interfaceName} peer={peer} setPeer={setPeer} /></section>
     </div><footer className="foot"><span>Linekin · USB 设备连接</span><span>{device ? <>{translate("版本", language)} {device.version}</> : ""}</span></footer></section></main></></Localize>;
 }
 const sprite = <svg aria-hidden="true" style={{ position: "absolute", width: 0, height: 0 }}><symbol id="computer" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M2 20h20M8 17l-1 3m9-3 1 3"/></symbol><symbol id="computer" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M2 20h20M8 17l-1 3m9-3 1 3"/></symbol><symbol id="collapse" viewBox="0 0 24 24"><path d="M9 4v16M15 8l-4 4 4 4"/></symbol><symbol id="mac" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M2 20h20M8 17l-1 3m9-3 1 3"/></symbol><symbol id="linux" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M9 8h6m-6 4h6m-6 4h3"/></symbol><symbol id="usb" viewBox="0 0 24 24"><path d="M12 21V4m0 0L8 8m4-4 4 4m-4 5h5l2 2m-7-2H8l-2 2"/><circle cx="6" cy="17" r="2"/><path d="M18 15v4"/></symbol><symbol id="settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19 13.5a7 7 0 0 0 0-3l2-1.5-2-3.5-2.3 1a7 7 0 0 0-2.6-1.5L13.7 3h-3.4l-.4 2a7 7 0 0 0-2.6 1.5L5 5.5 3 9l2 1.5a7 7 0 0 0 0 3L3 15l2 3.5 2.3-1a7 7 0 0 0 2.6 1.5l.4 2h3.4l.4-2a7 7 0 0 0 2.6-1.5l2.3 1 2-3.5z"/></symbol><symbol id="refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.5 9a7 7 0 0 1 11.8-2L20 12M4 12l2.7 5a7 7 0 0 0 11.8-2"/></symbol></svg>;

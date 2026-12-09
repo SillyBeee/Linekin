@@ -1,0 +1,15 @@
+.home-topology { display: grid; grid-template-columns: minmax(0,1fr) minmax(80px,.7fr) minmax(0,1fr); align-items: center; gap: 12px; padding: clamp(18px,3vw,36px); margin-top: 16px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface,var(--neutral-00)); }
+.home-end { min-width: 0; display: grid; justify-items: center; text-align: center; gap: 3px; overflow-wrap: anywhere; }
+.home-end strong { font-size: clamp(16px,2vw,23px); }
+.home-end small,.home-end > span:last-child,.home-wire small { font-size: 13px; color: var(--sub); }
+.home-device-icon { display: grid; place-items: center; width: 52px; height: 52px; margin-bottom: 7px; background: var(--neutral-100); border-radius: 14px; }
+.home-device-icon .platform-mark { width: 30px; height: 30px; }
+.home-wire { position: relative; display: grid; justify-items: center; gap: 5px; text-align: center; }
+.home-wire::before { content: ''; position: absolute; top: 15px; width: 100%; border-top: 1px dashed var(--sub); }
+.home-wire[data-active=true]::before { border-top: 2px solid var(--accent); }
+.home-wire > span { position: relative; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--neutral-100); color: var(--sub); }
+.home-wire[data-active=true] > span { color: var(--accent); }
+.home-panels { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,255px),1fr)); align-items: start; gap: 16px; margin-top: 16px; }
+.home-panels :is(.connection-overview,.share-panel) { margin: 0; border: 1px solid var(--line); padding: 18px; background: var(--surface,var(--neutral-00)); border-radius: 14px; min-width: 0; }
+.home-panels .share-actions { flex-wrap: wrap; }
+@media (max-width: 650px) { .home-topology { gap: 5px; padding: 14px 8px; grid-template-columns: minmax(0,1fr) 65px minmax(0,1fr); } }

@@ -3,6 +3,10 @@ html, body { background: transparent; }
   position: relative;
   display: grid;
   --chrome-height: 32px;
+  --control-width: 22px;
+  --control-gap: 1px;
+  --control-inset: 10px;
+  --window-controls-width: calc(3 * var(--control-width) + 2 * var(--control-gap) + 2 * var(--control-inset));
   grid-template-rows: minmax(0, 1fr);
   height: 100vh;
   box-sizing: border-box;
@@ -23,13 +27,15 @@ html, body { background: transparent; }
   user-select: none;
   -webkit-user-select: none;
 }
+#root:has(> .mac-titlebar-drag) { border: 0; border-radius: 0; }
+.mac-titlebar-drag { position: absolute; inset: 0 0 auto var(--window-controls-width); z-index: 2; height: var(--chrome-height); user-select: none; -webkit-user-select: none; }
 .window-drag { flex: 1; }
-.window-controls { display: flex; align-items: center; gap: 1px; padding-left: 10px; }
+.window-controls { display: flex; align-items: center; gap: var(--control-gap); padding-inline: var(--control-inset); }
 .window-controls button {
   display: grid;
   place-items: center;
   position: relative;
-  width: 22px;
+  width: var(--control-width);
   height: 24px;
   border: 0;
   border-radius: 4px;

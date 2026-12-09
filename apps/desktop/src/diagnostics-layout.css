@@ -1,0 +1,12 @@
+.diag-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 18px; align-items: start; }
+.diag-card { padding: clamp(18px, 2.2vw, 28px); background: var(--surface, var(--neutral-00)); border: 1px solid var(--line); border-radius: 16px; min-width: 0; }
+.diag-card h2 { margin: 0 0 20px; font-size: 18px; color: var(--ink); }
+.diag-steps { list-style: none; padding: 0; margin: 0; }
+.diag-steps li { position: relative; margin-left: 6px; padding: 0 0 28px 24px; border-left: 2px solid var(--line); }
+.diag-steps li:last-child { border-left-color: transparent; padding-bottom: 2px; }
+.diag-steps li::before { position: absolute; content: ''; top: 5px; left: -7px; width: 8px; height: 8px; border-radius: 50%; border: 2px solid var(--sub); background: var(--surface, var(--neutral-00)); }
+.diag-steps li[data-ready=true]::before { background: var(--accent); border-color: var(--accent); }
+.diag-steps span { display: block; margin-top: 4px; color: var(--sub); font-size: 13px; }
+.diag-card .diagnostic-list { margin: 0; grid-template-columns: minmax(0, .85fr) minmax(0, 1.2fr); }
+.diag-card .diagnostic-list dd { text-align: right; }
+@media (max-width: 860px) { .diag-columns { grid-template-columns: minmax(0, 1fr); } }
