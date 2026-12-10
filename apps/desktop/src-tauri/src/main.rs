@@ -1317,6 +1317,10 @@ fn main() {
         .expect("failed to build Linekin")
         .run(|app, event| {
             use tauri::Manager;
+            #[cfg(target_os = "macos")]
+            if matches!(event, tauri::RunEvent::Reopen { .. }) {
+                show_main_window(app);
+            }
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
                 use std::sync::atomic::Ordering::SeqCst;
                 let state = app.state::<NetworkControl>();
