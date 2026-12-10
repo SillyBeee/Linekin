@@ -32,6 +32,16 @@ pub(crate) fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
     autostart_enabled()
 }
 
+#[cfg(windows)]
+fn platform_state() -> Result<EntryState, String> {
+    Ok(EntryState::Missing)
+}
+
+#[cfg(windows)]
+fn set_platform_state(_enabled: bool) -> Result<(), String> {
+    Err("Windows 开机启动暂不可用".into())
+}
+
 #[cfg(target_os = "linux")]
 fn platform_state() -> Result<EntryState, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};

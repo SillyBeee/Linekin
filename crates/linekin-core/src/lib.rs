@@ -5,6 +5,8 @@ pub mod hardware;
 pub mod pairing;
 pub mod sharing_session;
 pub mod trust;
+#[cfg(windows)]
+mod windows_net;
 
 use link_core::pairing::{CertificatePin, PairingIdentity};
 use std::{
@@ -147,7 +149,10 @@ pub fn interface_list() -> Result<Vec<InterfaceInfo>, String> {
     }
     #[cfg(target_os = "windows")]
     {
-        Err("Windows USB network interface inspection is not implemented yet".into())
+        Ok(windows_net::adapters()?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 }
 #[derive(Clone, Debug, serde::Serialize)]
@@ -204,8 +209,11 @@ pub fn interface_index(interface: &str) -> Result<u32, String> {
     }
     #[cfg(windows)]
     {
-        let _ = interface;
-        Err("Windows IPv6 interface indices are not implemented yet".into())
+        windows_net::adapters()?
+            .into_iter()
+            .find(|adapter| adapter.name == interface && adapter.index != 0)
+            .map(|adapter| adapter.index)
+            .ok_or_else(|| format!("cannot read interface index for {interface}"))
     }
 }
 

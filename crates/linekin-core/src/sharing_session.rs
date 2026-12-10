@@ -236,9 +236,11 @@ impl SharingHandle {
         network_factory: NetworkFactory,
         supplier_availability: SupplierAvailability,
     ) -> Result<Self, SessionError> {
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        return Err(SessionError::Unsupported("sharing requires macOS or Linux"));
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        return Err(SessionError::Unsupported(
+            "unsupported direct session platform",
+        ));
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             let direction = peer_direction(&config)?;
             let (tx, rx) = mpsc::sync_channel(32);
@@ -265,6 +267,11 @@ impl SharingHandle {
         }
     }
     pub fn request(&self, role: Role) -> Result<SessionRequestId, SessionError> {
+        if cfg!(windows) {
+            return Err(SessionError::Unsupported(
+                "Windows supports direct sessions only",
+            ));
+        }
         if role == Role::Supplier {
             (self.supplier_availability)().map_err(SessionError::Worker)?;
         }
@@ -485,6 +492,7 @@ struct Dispatcher<T: Transport> {
     network: Option<Box<dyn NetworkOps>>,
     network_factory: NetworkFactory,
     supplier_availability: SupplierAvailability,
+    direct_only: bool,
     transport: T,
     interface: String,
     preparing_platform: Option<RequestId>,
@@ -516,7 +524,9 @@ impl<T: Transport> Dispatcher<T> {
                         self.generation,
                         format_args!("ask_approval id={id:?} role={role:?}"),
                     );
-                    if role == Role::Supplier && (self.supplier_availability)().is_err() {
+                    if self.direct_only
+                        || (role == Role::Supplier && (self.supplier_availability)().is_err())
+                    {
                         let reject = self.machine.approve(id, false, now);
                         self.handle(reject, now);
                         self.set_error("local supplier is unavailable".into());
@@ -907,6 +917,7 @@ fn run_worker(
                     network: None,
                     network_factory,
                     supplier_availability,
+                    direct_only: cfg!(windows),
                     transport,
                     interface: config.interface.clone(),
                     preparing_platform: None,
@@ -1210,6 +1221,7 @@ mod tests {
             .unwrap(),
             network: None,
             supplier_availability: || Ok(()),
+            direct_only: false,
             network_factory: |_, _| {
                 Ok(Box::new(FakeNetwork {
                     events: Default::default(),
@@ -1764,7 +1776,7 @@ mod tests {
 
     static LOOPBACK_TEST_PORT: Mutex<()> = Mutex::new(());
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn trusted_listener_reconnects_after_dialer_worker_restarts() {
         let _port = LOOPBACK_TEST_PORT.lock().unwrap();
@@ -1850,7 +1862,7 @@ mod tests {
         listener.stop().unwrap();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn concurrent_commands_are_serialized_by_the_owner_thread() {
         let _port = LOOPBACK_TEST_PORT.lock().unwrap();
@@ -1886,7 +1898,7 @@ mod tests {
         assert!(matches!(handle.status(), Err(SessionError::Stopped)));
     }
 
-    #[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     #[test]
     fn non_linux_non_macos_platform_reports_sharing_unsupported() {
         let identity = Arc::new(PairingIdentity::generate().unwrap());

@@ -180,22 +180,9 @@ fn ensure_responder(
     })
 }
 
-#[cfg(unix)]
-pub(crate) fn interface_index(interface: &str) -> Result<u32, String> {
-    use std::ffi::CString;
-    extern "C" {
-        fn if_nametoindex(name: *const std::ffi::c_char) -> u32;
-    }
-    let name = CString::new(interface).map_err(|_| "无效网络接口")?;
-    let index = unsafe { if_nametoindex(name.as_ptr()) };
-    (index != 0)
-        .then_some(index)
-        .ok_or_else(|| "无法获取 USB 接口索引".into())
-}
-#[cfg(windows)]
-pub(crate) fn interface_index(_interface: &str) -> Result<u32, String> {
-    Err("Windows IPv6 自动发现暂不可用".into())
-}
+#[cfg(any(unix, windows))]
+pub(crate) use linekin_core::interface_index;
+
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn interface_index(_interface: &str) -> Result<u32, String> {
     Err("此平台暂不支持自动发现".into())

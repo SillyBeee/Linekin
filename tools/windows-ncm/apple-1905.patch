@@ -1,0 +1,101 @@
+diff --git a/NCM-Driver-for-Windows/host/SidelineAppleNcm1902.inf b/NCM-Driver-for-Windows/host/SidelineAppleNcm1902.inf
+index d08b1b9..d39ff94 100644
+--- a/NCM-Driver-for-Windows/host/SidelineAppleNcm1902.inf
++++ b/NCM-Driver-for-Windows/host/SidelineAppleNcm1902.inf
+@@ -1,4 +1,4 @@
+-; Apple USB NCM composite-parent driver for 05AC:1902. Build template.
++; Apple USB NCM composite-parent driver for 05AC:1905. Build template.
+ ; Derived from Microsoft NCM sample; upstream copyright/license retained in source.
+ [Version]
+ Signature="$WINDOWS NT$"
+@@ -13,7 +13,7 @@ PnpLockdown=1
+ %ProviderName%=Models,NTamd64.10.0...26100
+ 
+ [Models.NTamd64.10.0...26100]
+-%DeviceDesc%=Apple1902,USB\VID_05AC&PID_1902
++%DeviceDesc%=Apple1902,USB\VID_05AC&PID_1905
+ 
+ [Apple1902.NT]
+ AddReg=Apple1902_AddReg
+diff --git a/NCM-Driver-for-Windows/host/apple1902_validation.h b/NCM-Driver-for-Windows/host/apple1902_validation.h
+index bc8f773..d1b156f 100644
+--- a/NCM-Driver-for-Windows/host/apple1902_validation.h
++++ b/NCM-Driver-for-Windows/host/apple1902_validation.h
+@@ -11,7 +11,7 @@ struct Configuration {
+ };
+ 
+ inline bool IsSupported(unsigned vendor, unsigned product)
+-{ return vendor == 0x05ac && product == 0x1902; }
++{ return vendor == 0x05ac && product == 0x1905; }
+ 
+ inline unsigned Read16(const unsigned char* p)
+ { return unsigned(p[0]) | (unsigned(p[1]) << 8); }
+diff --git a/NCM-Driver-for-Windows/host/device.cpp b/NCM-Driver-for-Windows/host/device.cpp
+index 00ff86f..e3c1c9a 100644
+--- a/NCM-Driver-for-Windows/host/device.cpp
++++ b/NCM-Driver-for-Windows/host/device.cpp
+@@ -149,7 +149,7 @@ UsbNcmHostDevice::InitializeDevice(
+         }
+     }
+ 
+-    // Independent experiment: only the 1902 composite parent is supported.
++    // Independent experiment: only the 1905 composite parent is supported.
+     USB_DEVICE_DESCRIPTOR deviceDescriptor;
+     WdfUsbTargetDeviceGetDeviceDescriptor(m_WdfUsbTargetDevice, &deviceDescriptor);
+     
+diff --git a/tests/host_reprepare_probe.py b/tests/host_reprepare_probe.py
+index 3ae9b86..fae0d2f 100644
+--- a/tests/host_reprepare_probe.py
++++ b/tests/host_reprepare_probe.py
+@@ -10,7 +10,7 @@ from lifecycle_policy_tests import function_body
+ 
+ # Deliberately stop before USB descriptor/adapter calls: no pretend USB bus.
+ creation_prefix = function_body('InitializeDevice').split(
+-    '// Independent experiment: only the 1902 composite parent is supported.')[0]
++    '// Independent experiment: only the 1905 composite parent is supported.')[0]
+ setting_body = function_body('SelectSetting')
+ shim = r'''
+ #include <cassert>
+diff --git a/tests/package_tests.py b/tests/package_tests.py
+index 50c46d7..b9d6538 100644
+--- a/tests/package_tests.py
++++ b/tests/package_tests.py
+@@ -62,14 +62,14 @@ class PackageTests(unittest.TestCase):
+         self.assertEqual(model_rows(26099), [])
+         self.assertEqual(len(model_rows(26100)), 1)
+         self.assertEqual(len(model_rows(26200)), 1)
+-    def test_only_1902_parent_can_bind(self):
++    def test_only_1905_parent_can_bind(self):
+         rows = model_rows()
+         self.assertEqual(len(rows), 1)
+-        self.assertEqual([x.upper() for x in rows[0][1]], ['USB\\VID_05AC&PID_1902'])
+-        for ids, expected in [(['USB\\VID_05AC&PID_1902&REV_1701','USB\\VID_05AC&PID_1902'], True),
+-                              (['USB\\VID_05AC&PID_1905'], False),
++        self.assertEqual([x.upper() for x in rows[0][1]], ['USB\\VID_05AC&PID_1905'])
++        for ids, expected in [(['USB\\VID_05AC&PID_1905&REV_1701','USB\\VID_05AC&PID_1905'], True),
++                              (['USB\\VID_05AC&PID_1902'], False),
+                               (['USB\\MS_COMP_WINNCM'], False),
+-                              (['USB\\VID_05AC&PID_1902&MI_00'], False)]:
++                              (['USB\\VID_05AC&PID_1905&MI_00'], False)]:
+             binds = any(i.upper() in {h.upper() for h in ids} for _, supported in rows for i in supported)
+             self.assertEqual(binds, expected)
+ 
+diff --git a/tests/validation_tests.cpp b/tests/validation_tests.cpp
+index f2240de..d263871 100644
+--- a/tests/validation_tests.cpp
++++ b/tests/validation_tests.cpp
+@@ -35,10 +35,10 @@ static std::vector<unsigned char> Fixture()
+ 
+ int main()
+ {
+-    // Detect reverting to 1905 detection or admitting another USB vendor.
+-    CHECK(IsSupported(0x05ac,0x1902));
+-    CHECK(!IsSupported(0x05ac,0x1905));
+-    CHECK(!IsSupported(0x1234,0x1902));
++    // Detect reverting to 1902 detection or admitting another USB vendor.
++    CHECK(IsSupported(0x05ac,0x1905));
++    CHECK(!IsSupported(0x05ac,0x1902));
++    CHECK(!IsSupported(0x1234,0x1905));
+     Configuration c{};
+     auto good = Fixture();
+     CHECK(good.size()==173);

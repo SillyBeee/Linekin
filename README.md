@@ -76,7 +76,19 @@ target/debug/linekin peers
 
 Linux 上，两端用同样的接口与对端参数运行 `linekin start`，也可以让一端使用桌面端。CLI 的 `status` 会显示连接状态、审批状态和请求 ID。用 `request supplier` 提议供网，或用 `request receiver` 请求对端供网。接收请求的一端用 `approve ID supplier|receiver yes|no` 回复，角色填写该端在 `status` 中看到的角色。用 `cancel ID` 取消请求，用 `stop` 结束会话并恢复网络。关闭标准输入、Ctrl-C 和 SIGTERM 也会触发会话清理。
 
-macOS 的 CLI 可完成诊断、发现、配对和可信认证。实际供网与接收需要桌面应用内的系统授权组件。Windows 的直连接口诊断和共享暂未实现。
+macOS 的 CLI 可完成诊断、发现、配对和可信认证。实际供网与接收需要桌面应用内的系统授权组件。Windows CLI 和桌面端已接入 USB / Thunderbolt / USB4 网卡枚举、IPv6 发现、配对和安全直连，已在一台 Windows 测试机上通过 Apple USB CDC-NCM 候选驱动验证与 Mac 的 CLI 双向发现、六位码配对、免码连接和直连会话。Windows 协同供网及正式签名驱动的安装交付仍待完成。
+
+#### Debian / Ubuntu 安装 CLI 和用户态 NCM
+
+在目标架构的 Linux 构建机上准备好 CLI 二进制和 `build-essential pkg-config libusb-1.0-0-dev` 后，运行 `scripts/debian/build-cli-packages target/release/linekin dist`。将生成的两个同架构 deb 放在同一目录，在无桌面版的目标机上一起安装：
+
+```sh
+sudo apt install ./linekin-cli_*.deb ./linekin-ncm_*.deb
+systemctl is-active linekin-ncm.service
+linekin links
+```
+
+已安装包含 NCM 后端的 Linekin 桌面 deb 时，只安装 CLI deb 即可复用桌面包的 helper。服务启动后插入匹配的 USB 设备，再检查接口。首次配对和无人值守共享服务另行配置。
 
 #### Linux 无人值守服务
 

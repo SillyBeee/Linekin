@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Run on the target Debian/Ubuntu architecture with a matching CLI executable.
+set -euo pipefail
+if [[ $# != 2 ]]; then
+    echo "Usage: $0 LINEKIN_BINARY OUTPUT_DIRECTORY" >&2
+    exit 2
+fi
+root=$(cd "$(dirname "$0")/../.." && pwd)
+binary=$(realpath "$1")
+version=$("$binary" version)
+version=${version#linekin }
+dpkg --validate-version "$version"
+arch=$(dpkg --print-architecture)
+mkdir -p "$2"
+out=$(realpath "$2")
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cli="$tmp/cli"
+backend="$tmp/backend"
+mkdir -p "$cli/DEBIAN" "$backend/DEBIAN"
+cp -R "$root/tools/linux-ncm" "$tmp/src"
+make -B -C "$tmp/src" all test
+install -Dm755 "$tmp/src/linekin-ncm" "$backend/usr/libexec/linekin-ncm"
+install -Dm644 "$root/packaging/linux-ncm/linekin-ncm.service" "$backend/lib/systemd/system/linekin-ncm.service"
+install -Dm644 "$root/packaging/linux-ncm/70-linekin-ncm.rules" "$backend/lib/udev/rules.d/70-linekin-ncm.rules"
+for hook in postinst prerm postrm; do
+    install -m755 "$root/scripts/debian/$hook" "$backend/DEBIAN/$hook"
+done
+install -Dm755 "$binary" "$cli/usr/bin/linekin"
+cat > "$backend/DEBIAN/control" <<CONTROL
+Package: linekin-ncm
+Version: $version
+Architecture: $arch
+Maintainer: Linekin maintainers
+Depends: libc6, libusb-1.0-0, adduser, init-system-helpers, systemd, udev, iproute2
+Conflicts: linekin
+Description: Linekin userspace USB network backend for Apple 05ac:1905
+CONTROL
+cat > "$cli/DEBIAN/control" <<CONTROL
+Package: linekin-cli
+Version: $version
+Architecture: $arch
+Maintainer: Linekin maintainers
+Depends: libc6, libgcc-s1, network-manager, iproute2, linekin-ncm (= $version) | linekin (>= $version)
+Description: Linekin command line for USB pairing and network sharing
+CONTROL
+dpkg-deb --root-owner-group --build "$backend" "$out/linekin-ncm_${version}_${arch}.deb"
+dpkg-deb --root-owner-group --build "$cli" "$out/linekin-cli_${version}_${arch}.deb"

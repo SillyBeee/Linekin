@@ -244,7 +244,7 @@ function PairingForm({ device, addresses, interfaceName, peer, setPeer }: { devi
       {activeMessage && <p className="connection-message" role="alert">{activeMessage}</p>}
       {retryAvailable && <button className="act" type="button" onClick={() => void retryConnection()}>重试连接</button>}
     </section>
-    <SharingControls peer={peer} status={sharingStatus} statusError={sharingStatusError} refreshStatus={refreshSharingStatus} />
+    {device?.os !== "windows" && <SharingControls peer={peer} status={sharingStatus} statusError={sharingStatusError} refreshStatus={refreshSharingStatus} />}
     </div>
     {!peer && candidates.map(candidate => <div className="device-row" key={candidate.pin}><span>{candidate.address} · {candidate.trusted ? "已配对" : "新设备"}</span><button className={`tool ${candidate.trusted ? "candidate-connect" : "candidate-pair"}`} type="button" disabled={busy} onClick={() => void pair(candidate)}>{candidate.trusted ? "连接" : "配对"}</button></div>)}
     {comparisonCode && <section className="pair-code" role="alertdialog" aria-label="确认配对验证码"><h3>核对两台设备显示的六位数字</h3><strong>{comparisonCode}</strong><p>只有两端显示完全一致时才批准；不一致请拒绝。</p><div className="choices"><button className="act primary" type="button" onClick={() => void approve(true)}>一致，批准</button><button className="act" type="button" onClick={() => void approve(false)}>不一致，拒绝</button></div></section>}

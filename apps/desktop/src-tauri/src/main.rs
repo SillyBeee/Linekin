@@ -325,7 +325,13 @@ async fn usb_interfaces() -> Result<Vec<String>, String> {
     { tauri::async_runtime::spawn_blocking(mac_usb_interfaces).await.map_err(|e| e.to_string())? }
     #[cfg(target_os = "linux")]
     { linux_usb_interfaces().await }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            Ok(linekin_core::interface_list()?.into_iter().map(|link| link.name).collect())
+        }).await.map_err(|error| error.to_string())?
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     { Ok(Vec::new()) }
 }
 
@@ -394,7 +400,21 @@ async fn usb_link(interface: String) -> Result<Option<UsbLink>, String> {
         .await
         .map_err(|error| error.to_string())?
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            Ok(linekin_core::interface_list()?.into_iter().find(|link| link.name == interface)
+                .map(|link| UsbLink {
+                    interface: link.name,
+                    active: Some(link.active),
+                    addresses: link.addresses,
+                    userspace_tap: false,
+                    tap_index: None,
+                    nm_managed: None,
+                }))
+        }).await.map_err(|error| error.to_string())?
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = interface;
         Ok(None)
@@ -471,11 +491,15 @@ impl NetworkControl {
         Ok(guard)
     }
 }
+#[cfg(target_os = "macos")]
 mod mac_supplier;
 mod sharing_session;
 mod connection_trace;
 
 fn supplier_capability() -> Result<(), String> {
+    #[cfg(windows)]
+    return Err("Windows 当前支持安全直连，协同供网暂不可用".into());
+    #[cfg(target_os = "macos")]
     static CHECK: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     #[cfg(target_os = "macos")]
     {
@@ -483,9 +507,8 @@ fn supplier_capability() -> Result<(), String> {
             .get_or_init(|| mac_supplier::supplier_availability().map(|_| ()))
             .clone();
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = CHECK;
         Ok(())
     }
 }
