@@ -17,11 +17,11 @@ struct DiskDetails {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct SystemDetails {
+pub struct SystemDetails {
     #[serde(default)]
-    pub(crate) usb_ipv4: Option<std::net::Ipv4Addr>,
-    hostname: Option<String>,
-    os: String,
+    pub usb_ipv4: Option<std::net::Ipv4Addr>,
+    pub hostname: Option<String>,
+    pub os: String,
     distro_id: Option<String>,
     #[serde(default)]
     distro_like: Vec<String>,
@@ -29,17 +29,32 @@ pub(crate) struct SystemDetails {
     gpus: Vec<String>,
     os_version: Option<String>,
     kernel: Option<String>,
-    architecture: String,
+    pub architecture: String,
     cpu: Option<String>,
     memory: MemoryDetails,
     disks: Vec<DiskDetails>,
 }
 
-pub(crate) fn collect_system_details() -> SystemDetails {
+pub fn local_hostname() -> Option<String> {
+    let mut command = std::process::Command::new("hostname");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+pub fn collect_system_details() -> SystemDetails {
     let release = linux_release();
     SystemDetails {
         usb_ipv4: None,
-        hostname: super::local_hostname(),
+        hostname: local_hostname(),
         distro_id: release.get("ID").cloned(),
         distro_like: release
             .get("ID_LIKE")
@@ -68,7 +83,7 @@ fn parse_release(text: &str) -> HashMap<String, String> {
         .collect()
 }
 
-pub(crate) fn linux_release() -> HashMap<String, String> {
+pub fn linux_release() -> HashMap<String, String> {
     #[cfg(target_os = "linux")]
     for path in ["/etc/os-release", "/usr/lib/os-release"] {
         if let Ok(text) = std::fs::read_to_string(path) {

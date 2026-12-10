@@ -93,7 +93,7 @@ impl DiscoveryResponder {
     }
 }
 
-/// Send one multicast query and collect up to 64 distinct peers by the deadline.
+/// Repeat the multicast query while collecting up to 64 distinct peers by the deadline.
 /// `local` must specify a link-local address and nonzero interface index. Use
 /// local port zero to let the OS assign a source port.
 pub fn discover(
@@ -116,18 +116,24 @@ pub fn discover(
     query[..QUERY.len()].copy_from_slice(QUERY);
     query[QUERY.len()..].copy_from_slice(&nonce);
     let destination = SocketAddrV6::new(GROUP, discovery_port, 0, local.scope_id());
-    send(&socket, &query, destination)?;
-
+    let retry_interval = Duration::from_millis(750);
     let mut peers = Vec::new();
     let mut packet = [0; REPLY_LEN + 1];
-    while peers.len() < MAX_PEERS {
-        let Some((len, source)) = recv_until(&socket, &mut packet, deadline)? else {
-            break;
-        };
-        if let Some(peer) = parse_reply(&packet[..len], source, local, nonce) {
-            if !peers.contains(&peer) {
-                peers.push(peer);
+    loop {
+        send(&socket, &query, destination)?;
+        let retry_at = (Instant::now() + retry_interval).min(deadline);
+        while let Some((len, source)) = recv_until(&socket, &mut packet, retry_at)? {
+            if let Some(peer) = parse_reply(&packet[..len], source, local, nonce) {
+                if !peers.contains(&peer) {
+                    peers.push(peer);
+                    if peers.len() == MAX_PEERS {
+                        return Ok(peers);
+                    }
+                }
             }
+        }
+        if Instant::now() >= deadline {
+            break;
         }
     }
     Ok(peers)

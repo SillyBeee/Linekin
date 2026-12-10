@@ -172,6 +172,7 @@ fn finish_hide(window: &tauri::Window, has_host: bool) {
 mod tray_runtime;
 
 mod autostart;
+mod trust { pub use linekin_core::trust::*; }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct TrayLabels([tauri::menu::MenuItem<tauri::Wry>; 4]);
@@ -197,7 +198,7 @@ fn set_tray_language(app: tauri::AppHandle, language: String) -> Result<(), Stri
     Ok(())
 }
 
-mod hardware;
+use linekin_core::hardware;
 
 #[tauri::command]
 async fn system_details() -> Result<hardware::SystemDetails, String> {
@@ -233,20 +234,7 @@ async fn device_status() -> Result<DeviceStatus, String> {
     })
 }
 
-fn local_hostname() -> Option<String> {
-    let mut command = Command::new("hostname");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let output = command.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (!name.is_empty()).then_some(name)
-}
+use hardware::local_hostname;
 
 #[derive(serde::Serialize)]
 struct UsbLink {
@@ -814,7 +802,6 @@ struct PairingControl(
 mod auto_pair;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod headless;
-mod trust;
 
 fn pairing_directory(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     use tauri::Manager;
@@ -843,30 +830,7 @@ fn pairing_pin(
 fn production_identity(
     directory: &std::path::Path,
 ) -> Result<link_core::pairing::PairingIdentity, String> {
-    use link_core::pairing::PairingIdentity;
-    let identity =
-        if let Some(bytes) = trust::read_identity(directory).map_err(|error| error.to_string())? {
-            let prefix: [u8; 4] = bytes
-                .get(..4)
-                .and_then(|prefix| prefix.try_into().ok())
-                .ok_or("本机配对身份文件损坏")?;
-            let payload = &bytes[4..];
-            let length = u32::from_be_bytes(prefix) as usize;
-            if length == 0 || length >= payload.len() {
-                return Err("本机配对身份文件损坏".into());
-            }
-            PairingIdentity::from_der(payload[..length].to_vec(), payload[length..].to_vec())
-                .map_err(|error| error.to_string())?
-        } else {
-            let identity = PairingIdentity::generate().map_err(|error| error.to_string())?;
-            let cert = identity.certificate_der();
-            let mut bytes = (cert.len() as u32).to_be_bytes().to_vec();
-            bytes.extend_from_slice(cert);
-            bytes.extend_from_slice(identity.private_key_der());
-            trust::write_identity(directory, &bytes).map_err(|error| error.to_string())?;
-            identity
-        };
-    Ok(identity)
+    linekin_core::production_identity(directory)
 }
 
 #[derive(serde::Serialize)]
@@ -1182,7 +1146,7 @@ async fn pair_peer_inner(
                     .map_err(|e| format!("旧共享会话未能恢复：{e}"))?;
                 owners.sharing = None;
             }
-            let handle = sharing_session::SharingHandle::start(sharing_session::Config {
+            let handle = sharing_session::start(sharing_session::Config {
                 local_profile: Some(info.clone()),
                 local: sharing_local,
                 expected_peer,
@@ -1190,7 +1154,7 @@ async fn pair_peer_inner(
                 interface: interface.clone(),
                 identity,
                 trusted_pin: pin,
-                trace: Some(trace.clone()),
+                trace: Some(std::sync::Arc::new(trace.clone())),
             })
             .map_err(|e| format!("启动协同供网通道失败：{e}"))?;
             owners.sharing = Some(ManagedSharing {
@@ -1272,9 +1236,11 @@ fn main() {
             let _ = (window, event);
         })
         .setup(|_app| {
+            use tauri::Manager;
+            let owner = linekin_core::OwnerLock::acquire(&pairing_directory(_app.handle())?)?;
+            _app.manage(owner);
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
-                use tauri::Manager;
                 let enabled = load_close_to_tray(&_app.handle());
                 _app.state::<CloseToTrayPreference>()
                     .0

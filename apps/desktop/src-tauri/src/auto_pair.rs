@@ -3,23 +3,13 @@ use serde::Serialize;
 use std::{
     io,
     net::{Ipv6Addr, SocketAddrV6},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
-    },
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 use tauri::Manager;
 
 pub(crate) static PAIR_APPROVAL: OnceLock<Mutex<Option<std::sync::mpsc::SyncSender<bool>>>> =
     OnceLock::new();
-struct ActiveResponder {
-    endpoint: SocketAddrV6,
-    stop: Arc<AtomicBool>,
-    thread: std::thread::JoinHandle<()>,
-}
-static RESPONDER: OnceLock<Mutex<Option<ActiveResponder>>> = OnceLock::new();
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
@@ -170,7 +160,7 @@ fn ensure_responder(
     app: &tauri::AppHandle,
     interface: &str,
     local: Ipv6Addr,
-    index: u32,
+    _index: u32,
 ) -> Result<(), ScanError> {
     let state = app.state::<crate::PairingControl>();
     if state.0.lock().map_err(|e| e.to_string())?.is_none() {
@@ -182,46 +172,12 @@ fn ensure_responder(
         .map_err(|e| e.to_string())?
         .clone()
         .ok_or_else(|| "本机配对身份尚未就绪".to_owned())?;
-    let endpoint = SocketAddrV6::new(local, link_core::discovery::DISCOVERY_PORT, 0, index);
-    let mut slot = RESPONDER
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .map_err(|e| e.to_string())?;
-    if slot
-        .as_ref()
-        .is_some_and(|r| r.endpoint == endpoint && !r.thread.is_finished())
-    {
-        return Ok(());
-    }
-    if let Some(old) = slot.take() {
-        old.stop.store(true, Ordering::Release);
-        let _ = old.thread.join();
-    }
-    let mut responder =
-        link_core::discovery::DiscoveryResponder::bind(endpoint, 42791, identity.pin()).map_err(
-            |e| {
-                socket_error(
-                    &format!("启动 USB 发现应答器失败 interface={interface} endpoint={endpoint}"),
-                    e,
-                )
-            },
-        )?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let signal = Arc::clone(&stop);
-    let thread = std::thread::spawn(move || {
-        while !signal.load(Ordering::Acquire) {
-            if let Err(e) = responder.respond_once(Duration::from_millis(250)) {
-                eprintln!("USB discovery responder {endpoint}: {e}");
-                break;
-            }
-        }
-    });
-    *slot = Some(ActiveResponder {
-        endpoint,
-        stop,
-        thread,
-    });
-    Ok(())
+    linekin_core::discovery::ensure_responder(interface, local, identity.pin()).map_err(|error| {
+        socket_error(
+            &format!("启动 USB 发现应答器失败 interface={interface}"),
+            error,
+        )
+    })
 }
 
 #[cfg(unix)]

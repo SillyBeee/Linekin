@@ -59,6 +59,38 @@ pnpm --filter @linekin/desktop tauri build --debug --no-bundle -- --locked
 cargo test --workspace --locked
 ```
 
+### CLI
+
+独立 CLI 二进制为 `target/debug/linekin`，可在未安装桌面应用的机器上运行。默认读取当前用户的 Linekin 身份与信任记录。Linux 使用 `$XDG_DATA_HOME/app.linekin.desktop` 或 `~/.local/share/app.linekin.desktop`，macOS 使用 `~/Library/Application Support/app.linekin.desktop`。自定义目录可通过 `-d`（`--data-dir`）或 `LINEKIN_DATA_DIR` 指定。GUI 和 CLI 共用身份时，先退出正在运行并持有该身份的进程。设备和接口诊断、信任列表可同时读取。
+
+```sh
+cargo build --locked -p linekin-cli --bin linekin
+target/debug/linekin --help
+target/debug/linekin links --json
+target/debug/linekin info --json
+target/debug/linekin pin
+target/debug/linekin peers
+```
+
+连接 USB 后，两端同时执行 `linekin scan -i IFACE`，也可以由一端在桌面应用中发起扫描。用发现结果中的对端 IPv6 和 PIN，在两端执行 `linekin pair -i IFACE -a PEER_IPV6 -p PEER_PIN`，或在桌面端选择该设备。比较两端显示的同组六位数字，再分别确认。已信任设备可用 `linekin connect -i IFACE -a PEER_IPV6 -p PEER_PIN` 重新认证。可用 `linekin forget PEER_PIN` 撤销信任。原有多级命令和长参数仍可使用。
+
+Linux 上，两端用同样的接口与对端参数运行 `linekin start`，也可以让一端使用桌面端。CLI 的 `status` 会显示连接状态、审批状态和请求 ID。用 `request supplier` 提议供网，或用 `request receiver` 请求对端供网。接收请求的一端用 `approve ID supplier|receiver yes|no` 回复，角色填写该端在 `status` 中看到的角色。用 `cancel ID` 取消请求，用 `stop` 结束会话并恢复网络。关闭标准输入、Ctrl-C 和 SIGTERM 也会触发会话清理。
+
+macOS 的 CLI 可完成诊断、发现、配对和可信认证。实际供网与接收需要桌面应用内的系统授权组件。Windows 的直连接口诊断和共享暂未实现。
+
+#### Linux 无人值守服务
+
+服务使用自己的 root 身份目录 `/var/lib/linekin-cli`，并运行现有 NetworkManager 共享后端。USB 接口需要可用的 IPv6 链路本地地址。要启用供网或接收，该接口还需要由 NetworkManager 管理，可用 `linekin links --json` 检查。先用该目录完成一次配对。在另一端使用平常的身份目录，同时完成六位码确认。
+
+```sh
+cargo build --release --locked -p linekin-cli --bin linekin
+sudo target/release/linekin pin -d /var/lib/linekin-cli
+sudo target/release/linekin pair -d /var/lib/linekin-cli -i IFACE -a PEER_IPV6 -p PEER_PIN
+sudo scripts/install-linux-cli-service.sh target/release/linekin IFACE PEER_IPV6 PEER_PIN supplier
+```
+
+安装器启用 `linekin-cli.service`。末尾角色限制服务接受的本机角色，可填 `supplier` 或 `receiver`。省略角色时，服务只维持可信直连通道并拒绝共享请求。用 `journalctl -u linekin-cli.service` 查看连接和审批日志，用 `sudo systemctl disable --now linekin-cli.service` 停用服务。
+
 ### Ubuntu：不依赖开发服务器的 GUI 与 headless
 
 在仓库根目录执行。先安装系统依赖并缓存锁文件指定的 Cargo 依赖；`--offline` 不会下载缺失的依赖。如果前端在另一台机器构建，请同步整个最新的 `apps/desktop/dist`，不要只复制 HTML 或与旧资源混合。
@@ -78,6 +110,8 @@ cargo build --offline --locked --target-dir target/headless -p linekin-desktop -
 | 目录 | 职责 |
 | --- | --- |
 | [`apps/desktop`](apps/desktop) | React / TypeScript 界面和 Tauri 2 桌面入口 |
+| [`apps/cli`](apps/cli) | 独立命令行入口 |
+| [`crates/linekin-core`](crates/linekin-core) | GUI 与 CLI 共用身份、信任、发现与共享会话 |
 | [`crates/link-core`](crates/link-core) | 设备配对、连接协议和切换状态逻辑 |
 | [`crates/platform-net`](crates/platform-net) | 系统网卡配置与网络共享适配 |
 

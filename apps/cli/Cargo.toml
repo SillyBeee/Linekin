@@ -1,0 +1,17 @@
+[package]
+name = "linekin-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "linekin"
+path = "src/main.rs"
+
+[dependencies]
+linekin-core = { path = "../../crates/linekin-core" }
+link-core = { path = "../../crates/link-core" }
+serde_json = "1"
+serde = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -11,18 +11,7 @@ use std::{
 const HELP: &str = "--headless-sharing pin\n--headless-sharing INTERFACE LOCAL_V6%ZONE PEER_V6%ZONE LOCAL_PIN PEER_PIN\nstdin: status | request supplier|receiver | approve ID supplier|receiver yes|no | cancel ID | stop\nZONE names or numeric indices refer to this computer. LINEKIN_DATA_DIR overrides the production identity directory.";
 
 fn directory() -> Result<PathBuf, String> {
-    if let Some(dir) = env::var_os("LINEKIN_DATA_DIR") {
-        return Ok(dir.into());
-    }
-    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is unset")?);
-    #[cfg(target_os = "macos")]
-    let base = home.join("Library/Application Support");
-    #[cfg(target_os = "linux")]
-    let base = env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| home.join(".local/share"));
-    Ok(base.join("app.linekin.desktop"))
+    linekin_core::data_directory(None)
 }
 
 fn endpoint(value: &str, interface: &str, index: u32) -> Result<SocketAddrV6, String> {
@@ -102,8 +91,9 @@ pub fn run() -> Result<(), String> {
         return Ok(());
     }
     let directory = directory()?;
+    let _owner = linekin_core::OwnerLock::acquire(&directory)?;
     if args == ["pin"] {
-        println!("{}", crate::production_identity(&directory)?.pin());
+        println!("{}", linekin_core::production_identity(&directory)?.pin());
         return Ok(());
     }
     let [interface, local, peer, own, other] = args.as_slice() else {
@@ -111,7 +101,7 @@ pub fn run() -> Result<(), String> {
     };
     let own: CertificatePin = own.parse().map_err(|e: io::Error| e.to_string())?;
     let other: CertificatePin = other.parse().map_err(|e: io::Error| e.to_string())?;
-    let identity = Arc::new(crate::production_identity(&directory)?);
+    let identity = Arc::new(linekin_core::production_identity(&directory)?);
     if identity.pin() != own || own == other {
         return Err("local pin mismatch or peer pin equals local pin".into());
     }
@@ -133,7 +123,7 @@ pub fn run() -> Result<(), String> {
     {
         return Err("local USB address mismatch".into());
     }
-    let h = SharingHandle::start(Config {
+    let h = crate::sharing_session::start(Config {
         local_profile: None,
         local: local.into(),
         expected_peer: (*peer.ip()).into(),

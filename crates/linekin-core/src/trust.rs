@@ -120,12 +120,45 @@ mod tests {
     }
 }
 
+pub fn forget(directory: &Path, pin: CertificatePin) -> io::Result<()> {
+    let path = directory.join("trusted-peers").join(pin.to_string());
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(error),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn contains(directory: &Path, pin: CertificatePin) -> io::Result<bool> {
     match fs::symlink_metadata(directory.join("trusted-peers").join(pin.to_string())) {
         Ok(metadata) => Ok(metadata.is_file()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+pub fn list(directory: &Path) -> io::Result<Vec<CertificatePin>> {
+    let peers = directory.join("trusted-peers");
+    let entries = match fs::read_dir(peers) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut pins = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        if let Some(name) = name.to_str() {
+            if let Ok(pin) = name.parse() {
+                pins.push(pin);
+            }
+        }
+    }
+    pins.sort_by_key(ToString::to_string);
+    Ok(pins)
 }
 
 pub fn remember(directory: &Path, pin: CertificatePin) -> io::Result<()> {
