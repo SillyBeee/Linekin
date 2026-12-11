@@ -66,6 +66,8 @@ pub struct Status {
     pub peer_info: Option<link_core::pairing::DeviceInfo>,
     pub listening: bool,
     pub connected: bool,
+    pub disconnected: bool,
+    pub reconnecting: bool,
     pub connection_attempts: u64,
     pub mode: SessionMode,
     pub request: Option<(SessionRequestId, Role)>,
@@ -84,6 +86,8 @@ impl Default for Status {
             peer_info: None,
             listening: false,
             connected: false,
+            disconnected: false,
+            reconnecting: false,
             connection_attempts: 0,
             mode: SessionMode::Direct,
             request: None,
@@ -370,10 +374,16 @@ impl SharingHandle {
 }
 
 trait Transport {
+    fn goodbye(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     fn send(&mut self, message: Message) -> io::Result<()>;
     fn receive(&mut self) -> io::Result<Option<Message>>;
 }
 impl Transport for SharingTransport {
+    fn goodbye(&mut self) -> io::Result<()> {
+        SharingTransport::goodbye(self, IO_TICK)
+    }
     fn send(&mut self, message: Message) -> io::Result<()> {
         SharingTransport::send(self, message, IO_TICK)
     }
@@ -839,7 +849,34 @@ fn run_worker(
         s.attempt_id = Some(trace.attempt_id().to_owned());
     }
     let mut stop_requested = false;
+    let mut reconnect_deadline: Option<Instant> = None;
     loop {
+        if let Some(deadline) = reconnect_deadline {
+            let link_changed = match config.local {
+                SocketAddr::V6(local) if local.ip().is_unicast_link_local() => {
+                    crate::interface_index(&config.interface).ok() != Some(local.scope_id())
+                        || crate::interface_address(
+                            &config.interface,
+                            Some(*local.ip()),
+                            Duration::ZERO,
+                        )
+                        .is_err()
+                }
+                _ => false,
+            };
+            if Instant::now() >= deadline || link_changed {
+                if let Ok(mut s) = status.lock() {
+                    s.reconnecting = false;
+                    s.disconnected = true;
+                    s.listening = false;
+                }
+                trace.event("disconnected", "stopped", None);
+                while !idle_commands(&rx, &mut stop_requested) {
+                    thread::sleep(IO_TICK);
+                }
+                break;
+            }
+        }
         let attempt_number = if let Ok(mut s) = status.lock() {
             s.listening = matches!(direction, PeerDirection::Listener);
             s.connection_attempts = s.connection_attempts.saturating_add(1);
@@ -904,6 +941,8 @@ fn run_worker(
                 if let Ok(mut s) = status.lock() {
                     s.peer_info = transport.peer_info.clone();
                     s.connected = true;
+                    s.disconnected = false;
+                    s.reconnecting = false;
                     s.listening = false;
                     s.last_error = None;
                     s.last_connected_at = Some(connected_at);
@@ -957,6 +996,9 @@ fn run_worker(
                             Command::Stop(reason, reply) => {
                                 let result = d.stop_session(reason);
                                 stop_requested = result.is_ok();
+                                if stop_requested && matches!(reason, StopReason::User) {
+                                    let _ = Transport::goodbye(&mut d.transport);
+                                }
                                 let _ = reply.send(result);
                             }
                             Command::Cancel(id, reply) => {
@@ -968,6 +1010,19 @@ fn run_worker(
                 }
                 if (stop || stop_requested) && d.pending_rollback.is_none() {
                     break;
+                }
+                let peer_ended = status.lock().map(|s| s.disconnected).unwrap_or(true);
+                if peer_ended {
+                    trace.event("disconnected", "stopped", None);
+                    while !idle_commands(&rx, &mut stop_requested) {
+                        thread::sleep(IO_TICK);
+                    }
+                    break;
+                }
+                reconnect_deadline = Some(Instant::now() + Duration::from_secs(15));
+                if let Ok(mut s) = status.lock() {
+                    s.reconnecting = true;
+                    s.last_error = None;
                 }
             }
             Err(e)
@@ -1067,6 +1122,9 @@ fn drive<T: Transport>(
                     let success = result.is_ok();
                     let _ = reply.send(result);
                     if success {
+                        if matches!(reason, StopReason::User) {
+                            let _ = Transport::goodbye(&mut d.transport);
+                        }
                         return true;
                     }
                     *stop = false;
@@ -1082,7 +1140,15 @@ fn drive<T: Transport>(
                     &format!("sharing_transport_disconnected: {e}"),
                     true,
                 );
-                d.set_error(e.to_string());
+                let peer_ended = link_core::sharing_transport::peer_ended(&e);
+                if peer_ended {
+                    d.update(|s| {
+                        s.disconnected = true;
+                        s.last_error = None;
+                    });
+                } else {
+                    d.set_error(e.to_string());
+                }
                 let actions = d.machine.disconnect();
                 d.handle(actions, Instant::now());
                 if let Ok(mut s) = d.status.lock() {
@@ -1778,7 +1844,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
-    fn trusted_listener_reconnects_after_dialer_worker_restarts() {
+    fn listener_reports_disconnect_until_explicit_reconnect() {
         let _port = LOOPBACK_TEST_PORT.lock().unwrap();
         let server = Arc::new(PairingIdentity::generate().unwrap());
         let client = Arc::new(PairingIdentity::generate().unwrap());
@@ -1831,13 +1897,25 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
-        dialer.stop_for_replacement().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !listener.status().unwrap().disconnected {
+            assert!(
+                Instant::now() < deadline,
+                "listener did not report disconnect"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(listener.status().unwrap().connection_attempts, attempts);
+        listener.stop_for_replacement().unwrap();
+        let listener =
+            SharingHandle::start(config(server.clone(), dialer_config.identity.pin(), None))
+                .unwrap();
         dialer_config.local_profile.as_mut().unwrap().details =
             Some(serde_json::json!({"usbIpv4": "169.254.1.3"}));
-        let replacement = SharingHandle::start(dialer_config).unwrap();
+        let replacement = SharingHandle::start(dialer_config.clone()).unwrap();
         wait(&replacement);
         wait(&listener);
-        assert!(listener.status().unwrap().connection_attempts > attempts);
         assert_eq!(
             listener
                 .status()
@@ -1848,16 +1926,19 @@ mod tests {
                 .unwrap()["usbIpv4"],
             "169.254.1.3"
         );
-        assert_eq!(
-            replacement
-                .status()
-                .unwrap()
-                .peer_info
-                .unwrap()
-                .details
-                .unwrap()["usbIpv4"],
-            "169.254.1.2"
-        );
+        replacement.stop_for_replacement().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !listener.status().unwrap().reconnecting {
+            assert!(
+                Instant::now() < deadline,
+                "listener did not start bounded reconnect"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let replacement = SharingHandle::start(dialer_config).unwrap();
+        wait(&replacement);
+        wait(&listener);
+        assert!(!listener.status().unwrap().disconnected);
         replacement.stop().unwrap();
         listener.stop().unwrap();
     }

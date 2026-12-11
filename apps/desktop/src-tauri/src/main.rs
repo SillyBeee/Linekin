@@ -533,6 +533,8 @@ struct SharingRequestDto {
 struct SharingStatusDto {
     peer_profile: Option<serde_json::Value>,
     connected: bool,
+    disconnected: bool,
+    reconnecting: bool,
     mode: SharingModeDto,
     request: Option<SharingRequestDto>,
     awaiting_approval: bool,
@@ -571,6 +573,8 @@ async fn sharing_status(app: tauri::AppHandle) -> Result<SharingStatusDto, Strin
             return Ok(SharingStatusDto {
                 peer_profile: None,
                 connected: false,
+                disconnected: false,
+                reconnecting: false,
                 mode: SharingModeDto::Direct,
                 request: None,
                 awaiting_approval: false,
@@ -607,6 +611,8 @@ async fn sharing_status(app: tauri::AppHandle) -> Result<SharingStatusDto, Strin
         Ok(SharingStatusDto {
             peer_profile,
             connected: status.connected,
+            disconnected: status.disconnected,
+            reconnecting: status.reconnecting,
             mode,
             request,
             awaiting_approval: status.awaiting_approval,

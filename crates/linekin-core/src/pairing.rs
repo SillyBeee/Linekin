@@ -108,7 +108,7 @@ fn pair(
     }
     crate::discovery::ensure_responder(interface, local_ip, identity.pin())
         .map_err(|error| error.to_string())?;
-    let info = device_profile();
+    let info = device_profile(interface)?;
     let authenticated = if let Some(confirm) = confirm {
         if identity.pin().to_string() < pin.to_string() {
             let mut local = local;
@@ -138,10 +138,27 @@ fn pair(
     }
     Ok(authenticated)
 }
-pub fn device_profile() -> DeviceInfo {
-    DeviceInfo {
-        name: crate::hardware::local_hostname().unwrap_or_else(|| "Linekin".into()),
+/// Collect the same device details advertised by the desktop application.
+pub fn device_profile(interface: &str) -> Result<DeviceInfo, String> {
+    let mut details = crate::hardware::collect_system_details();
+    details.usb_ipv4 = crate::interface_list()?
+        .into_iter()
+        .find(|link| link.name == interface)
+        .ok_or_else(|| format!("USB interface {interface} is unavailable"))?
+        .addresses
+        .iter()
+        .filter_map(|address| {
+            address
+                .split('/')
+                .next()?
+                .parse::<std::net::Ipv4Addr>()
+                .ok()
+        })
+        .find(|ip| !ip.is_unspecified() && !ip.is_loopback());
+    let name = details.hostname.clone().unwrap_or_else(|| "Linekin".into());
+    Ok(DeviceInfo {
+        name,
         platform: std::env::consts::OS.into(),
-        details: None,
-    }
+        details: Some(serde_json::to_value(details).map_err(|error| error.to_string())?),
+    })
 }

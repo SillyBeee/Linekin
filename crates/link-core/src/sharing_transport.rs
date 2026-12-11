@@ -17,10 +17,29 @@ use crate::{
 const PROTOCOL: &[u8] = b"linekin-sharing/2";
 const PROFILE_PROTOCOL: &[u8] = b"linekin-sharing/3";
 fn protocols(profile: Option<&DeviceInfo>) -> &'static [&'static [u8]] {
-    if profile.is_some() { &[PROFILE_PROTOCOL, PROTOCOL] } else { &[PROTOCOL] }
+    if profile.is_some() {
+        &[PROFILE_PROTOCOL, PROTOCOL]
+    } else {
+        &[PROTOCOL]
+    }
 }
 const FRAME_SIZE: usize = 10;
 const HEARTBEAT: [u8; FRAME_SIZE] = [0xfe; FRAME_SIZE];
+const GOODBYE: [u8; FRAME_SIZE] = [0xfd; FRAME_SIZE];
+
+#[derive(Debug)]
+struct PeerEnded;
+impl std::fmt::Display for PeerEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("peer ended the session")
+    }
+}
+impl std::error::Error for PeerEnded {}
+
+pub fn peer_ended(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|cause| cause.is::<PeerEnded>())
+}
+
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 // The peer's worker may be occupied applying network configuration or waiting for authorization.
 const PEER_SILENCE_LIMIT: Duration = Duration::from_secs(150);
@@ -46,7 +65,13 @@ impl SharingListener {
         self.accept_with_profile(timeout, identity, trusted_pin, None)
     }
 
-    pub fn accept_with_profile(self, timeout: Duration, identity: &PairingIdentity, trusted_pin: CertificatePin, profile: Option<&DeviceInfo>) -> io::Result<SharingTransport> {
+    pub fn accept_with_profile(
+        self,
+        timeout: Duration,
+        identity: &PairingIdentity,
+        trusted_pin: CertificatePin,
+        profile: Option<&DeviceInfo>,
+    ) -> io::Result<SharingTransport> {
         let deadline = pairing::deadline(timeout)?;
         let config = pairing_tls::server_config(identity, Some(trusted_pin), protocols(profile))?;
         let (socket, peer) = self.0.accept_scoped(deadline)?;
@@ -95,7 +120,14 @@ impl SharingTransport {
         Self::connect_with_profile(local, remote, timeout, identity, trusted_pin, None)
     }
 
-    pub fn connect_with_profile(local: SocketAddr, remote: SocketAddr, timeout: Duration, identity: &PairingIdentity, trusted_pin: CertificatePin, profile: Option<&DeviceInfo>) -> io::Result<Self> {
+    pub fn connect_with_profile(
+        local: SocketAddr,
+        remote: SocketAddr,
+        timeout: Duration,
+        identity: &PairingIdentity,
+        trusted_pin: CertificatePin,
+        profile: Option<&DeviceInfo>,
+    ) -> io::Result<Self> {
         let deadline = pairing::deadline(timeout)?;
         pairing::validate_endpoints(local, remote)?;
         let config = pairing_tls::client_config(identity, Some(trusted_pin), protocols(profile))?;
@@ -142,6 +174,11 @@ impl SharingTransport {
         self.write_frame(&encode(message)?, timeout)
     }
 
+    /// Tell a compatible peer that the user deliberately ended the session.
+    pub fn goodbye(&mut self, timeout: Duration) -> io::Result<()> {
+        self.write_frame(&GOODBYE, timeout)
+    }
+
     fn write_frame(&mut self, frame: &[u8; FRAME_SIZE], timeout: Duration) -> io::Result<()> {
         self.set_timeout(timeout)?;
         let result = with_stream(&mut self.tls, &mut self.socket, |stream| {
@@ -169,6 +206,8 @@ impl SharingTransport {
                 self.last_received = Instant::now();
                 if frame == HEARTBEAT {
                     Ok(None)
+                } else if frame == GOODBYE {
+                    Err(io::Error::new(io::ErrorKind::ConnectionAborted, PeerEnded))
                 } else {
                     decode(frame).map(Some)
                 }
@@ -246,19 +285,33 @@ fn handshake(
     while tls.is_handshaking() {
         tls.complete_io(socket)?;
     }
-    if !matches!(tls.alpn_protocol(), Some(PROTOCOL) | Some(PROFILE_PROTOCOL)) {return Err(invalid_frame());}
+    if !matches!(tls.alpn_protocol(), Some(PROTOCOL) | Some(PROFILE_PROTOCOL)) {
+        return Err(invalid_frame());
+    }
     pairing::check_pin(tls.peer_certificates(), Some(trusted_pin), identity.pin())?;
     Ok(())
 }
 
-fn exchange_profile(tls: &mut rustls::Connection, socket: &mut DeadlineStream, local: Option<&DeviceInfo>) -> io::Result<Option<DeviceInfo>> {
-    if tls.alpn_protocol() != Some(PROFILE_PROTOCOL) { return Ok(None); }
+fn exchange_profile(
+    tls: &mut rustls::Connection,
+    socket: &mut DeadlineStream,
+    local: Option<&DeviceInfo>,
+) -> io::Result<Option<DeviceInfo>> {
+    if tls.alpn_protocol() != Some(PROFILE_PROTOCOL) {
+        return Ok(None);
+    }
     let local = local.ok_or_else(invalid_frame)?;
     let dialer = matches!(tls, rustls::Connection::Client(_));
     with_stream(tls, socket, |mut stream| {
-        if dialer { pairing::write_info(&mut stream, local, true)?; stream.flush()?; }
+        if dialer {
+            pairing::write_info(&mut stream, local, true)?;
+            stream.flush()?;
+        }
         let peer = pairing::read_info(&mut stream, true)?;
-        if !dialer { pairing::write_info(&mut stream, local, true)?; stream.flush()?; }
+        if !dialer {
+            pairing::write_info(&mut stream, local, true)?;
+            stream.flush()?;
+        }
         Ok(Some(peer))
     })
 }

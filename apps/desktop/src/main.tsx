@@ -21,7 +21,7 @@ type Peer = { trusted?: boolean; details?: SystemDetailsData; name: string; plat
 type DiscoveredCandidate = { address: string; pin: string; trusted: boolean };
 type ShareRole = "supplier" | "receiver";
 type PeerProfile = Pick<Peer, "pin" | "name" | "platform"> & { details: SystemDetailsData };
-type SharingStatus = { peerProfile?: PeerProfile | null; connected: boolean; mode: "direct" | "localShares" | "peerShares"; request: null | { id: string; role: ShareRole }; awaitingApproval: boolean; lastError: string | null; supplierAvailable: boolean; supplierUnavailableReason: string | null; restoring: boolean; rollbackError: string | null; peerPin?: string | null; interface?: string | null; listening?: boolean; connectionAttempts?: number; lastConnectedAt?: number | null; attemptId?: string | null };
+type SharingStatus = { peerProfile?: PeerProfile | null; connected: boolean; disconnected?: boolean; reconnecting?: boolean; mode: "direct" | "localShares" | "peerShares"; request: null | { id: string; role: ShareRole }; awaitingApproval: boolean; lastError: string | null; supplierAvailable: boolean; supplierUnavailableReason: string | null; restoring: boolean; rollbackError: string | null; peerPin?: string | null; interface?: string | null; listening?: boolean; connectionAttempts?: number; lastConnectedAt?: number | null; attemptId?: string | null };
 const emptySharingStatus: SharingStatus = { connected: false, mode: "direct", request: null, awaitingApproval: false, lastError: null, supplierAvailable: false, supplierUnavailableReason: null, restoring: false, rollbackError: null };
 const icon = (name: string) => <svg className="ic" aria-hidden="true"><use href={`#${name}`} /></svg>;
 
@@ -83,10 +83,10 @@ function SharingControls({ peer, status, statusError, refreshStatus }: {
      {request && <div className="notice" role={status.awaitingApproval ? "alert" : "status"}>{awaitingDecision && <p>{status.awaitingApproval ? `对端请求：${request.role === "supplier" ? "由本机供网" : "由对端供网"}。批准后两端网络设置会协同切换。` : `正在请求：${request.role === "supplier" ? "由本机供网" : "由对端供网"}。等待对端确认…`}</p>}{!status.connected && <p role="alert">协同连接已断开；后端正在处理网络恢复，请勿拔线。</p>}
        {awaitingDecision && status.awaitingApproval && <div className="choices"><button className="act primary" type="button" disabled={busy || !status.connected || (!status.supplierAvailable && request.role === "supplier")} onClick={() => void run("sharing_approve", { id: request.id, role: request.role, approved: true })}>批准</button><button className="act" type="button" disabled={busy || !status.connected} onClick={() => void run("sharing_approve", { id: request.id, role: request.role, approved: false })}>拒绝</button></div>}
        {(!status.restoring || status.rollbackError) && <button className="act" type="button" disabled={busy || (!status.connected && !status.rollbackError)} onClick={() => void run("sharing_cancel", { id: request.id })}>{status.rollbackError ? "重试恢复" : status.mode === "direct" ? "取消申请" : "取消共享"}</button>}</div>}
-     {status.rollbackError && <p className="notice" role="alert">{translate("网络恢复失败：", language)}{status.rollbackError}{translate("。请重试恢复，暂不要拔线或退出应用。", language)}</p>}{status.lastError && <p role="alert">{translate("协同供网失败：", language)}{status.lastError}</p>}{statusError && <p role="alert">{statusError}</p>}{error && <p role="alert">{error}</p>}
+     {status.rollbackError && <p className="notice" role="alert">{translate("网络恢复失败：", language)}{status.rollbackError}{translate("。请重试恢复，暂不要拔线或退出应用。", language)}</p>}{status.lastError && !status.disconnected && <p role="alert">{translate("协同供网失败：", language)}{status.lastError}</p>}{statusError && <p role="alert">{statusError}</p>}{error && <p role="alert">{error}</p>}
    </section></Localize>;
 }
-function canReconnect(status: SharingStatus) { return !status.connected && status.mode === "direct" && !status.request && !status.restoring && !status.rollbackError; }
+function canReconnect(status: SharingStatus) { return !status.connected && status.mode === "direct" && !status.request && !status.restoring && !status.rollbackError && !status.disconnected && !status.reconnecting; }
 function PairingForm({ device, addresses, interfaceName, peer, setPeer }: { device?: DeviceStatus | null; addresses: string[]; interfaceName: string; peer?: Peer; setPeer: React.Dispatch<React.SetStateAction<Peer | undefined>> }) {
   const language = useLanguage();
   const [candidates, setCandidates] = useState<DiscoveredCandidate[]>([]); const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [scanError, setScanError] = useState(""); const [comparisonCode, setComparisonCode] = useState("");
@@ -219,16 +219,16 @@ function PairingForm({ device, addresses, interfaceName, peer, setPeer }: { devi
   }
   const local = localIPv4(addresses) || localV6;
   const linkReady = Boolean(localV6 && addresses.length);
-  const shareFailed = Boolean(sharingStatus.lastError || (connectionEvent?.stage === "failed" && !connectionEvent.retryable));
+  const shareFailed = !sharingStatus.disconnected && !sharingStatus.reconnecting && Boolean(sharingStatus.lastError || (connectionEvent?.stage === "failed" && !connectionEvent.retryable));
   const shareConnected = sharingStatus.connected;
-  const shareReconnecting = !shareConnected && (connectionEvent?.stage === "retrying" || wasConnected.current || Boolean(connectionEvent?.stage === "sharing_starting" && connectionEvent.outcome === "retrying"));
+  const shareReconnecting = !sharingStatus.disconnected && !shareConnected && (sharingStatus.reconnecting || connectionEvent?.stage === "retrying" || wasConnected.current || Boolean(connectionEvent?.stage === "sharing_starting" && connectionEvent.outcome === "retrying"));
   const shareConnecting = !shareConnected && !shareFailed && !shareReconnecting && (busy || Boolean(peer && (connectionEvent?.stage === "sharing_starting" || connectionEvent?.stage === "trust_saved")));
-  const shareLabel = shareConnected ? "共享 TLS 已连接" : shareFailed ? "共享 TLS 连接失败" : shareReconnecting ? "共享 TLS 重连中" : shareConnecting ? "正在建立共享 TLS" : "共享通道未连接";
-  const eventLabel = connectionEvent ? stageLabels[connectionEvent.stage] ?? connectionEvent.message ?? "连接处理中" : busy ? (comparisonCode ? "等待核对并批准安全码" : "正在建立 TLS 配对") : peer ? "身份已配对" : "尚未开始 TLS 配对";
+  const shareLabel = shareConnected ? "共享 TLS 已连接" : sharingStatus.disconnected ? "连接已中断" : shareFailed ? "共享 TLS 连接失败" : shareReconnecting ? "共享 TLS 重连中" : shareConnecting ? "正在建立共享 TLS" : "共享通道未连接";
+  const eventLabel = sharingStatus.disconnected ? "连接已中断" : connectionEvent ? stageLabels[connectionEvent.stage] ?? connectionEvent.message ?? "连接处理中" : busy ? (comparisonCode ? "等待核对并批准安全码" : "正在建立 TLS 配对") : peer ? "身份已配对" : "尚未开始 TLS 配对";
   const elapsed = phaseSince === undefined ? "" : `${Math.floor(Math.max(0, clock - phaseSince) / 60000).toString().padStart(2, "0")}:${(Math.floor(Math.max(0, clock - phaseSince) / 1000) % 60).toString().padStart(2, "0")}`;
-  const retryAvailable = !shareConnected && (Boolean(sharingStatus.lastError) || Boolean(connectionEvent?.retryable && (connectionEvent.stage === "failed" || connectionEvent.outcome === "failed")));
-  const discoveredText = scanError ? "自动发现失败" : candidates.length ? "已发现 USB 对端" : localV6 ? "正在自动发现对端" : "等待 USB 链路";
-  const activeMessage = connectionEvent?.stage === "failed" ? connectionEvent.message : sharingStatus.lastError;
+  const retryAvailable = !shareConnected && (Boolean(sharingStatus.disconnected) || Boolean(sharingStatus.lastError) || Boolean(connectionEvent?.retryable && (connectionEvent.stage === "failed" || connectionEvent.outcome === "failed")));
+  const discoveredText = sharingStatus.disconnected ? "连接已中断" : scanError ? "自动发现失败" : candidates.length ? "已发现 USB 对端" : localV6 ? "正在自动发现对端" : "等待 USB 链路";
+  const activeMessage = sharingStatus.disconnected || sharingStatus.reconnecting ? null : connectionEvent?.stage === "failed" ? connectionEvent.message : sharingStatus.lastError;
   return <Localize><>
     <section className="home-topology" aria-label="设备连接">
       <div className="home-end"><span className="home-device-icon"><SystemMark os={device?.os ?? ""} distroId={device?.distroId} distroLike={device?.distroLike} /></span><small>本机</small><strong>{device?.hostname || translate("本机", language)}</strong><span>{localIPv4(addresses) ?? interfaceName}</span></div>

@@ -38,6 +38,7 @@ const en: Record<string, string> = {
   "连接处理中": "Connection in progress",
   "已耗时": "Elapsed",
   "重试连接": "Retry connection",
+  "连接已中断": "Connection interrupted",
   "尚未发现匹配的可信设备，请确认 USB 链路后重试。": "No matching trusted device found. Check the USB link and retry.",
 
   "正在获取 IPv4…": "Getting IPv4…",

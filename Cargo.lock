@@ -2061,6 +2061,7 @@ dependencies = [
  "libc",
  "linekin-core",
  "link-core",
+ "platform-net",
  "serde",
  "serde_json",
 ]

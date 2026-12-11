@@ -10,39 +10,21 @@ use link_core::{
 use std::{
     collections::HashMap,
     env, io,
-    io::{BufRead, Write},
+    io::{BufRead, IsTerminal, Write},
     net::{Ipv6Addr, SocketAddrV6},
     path::PathBuf,
     process::ExitCode,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::Duration,
 };
 
-const HELP: &str = "Linekin CLI
-
-  linekin version
-  linekin links [--json]
-  linekin info [--json]
-  linekin pin [-d PATH]
-  linekin peers [-d PATH]
-  linekin forget PIN [-d PATH]
-  linekin scan -i IFACE [-t SECONDS] [--json] [-d PATH]
-  linekin pair|connect -i IFACE -a IPV6[%IFACE] -p PIN [--local IPV6] [-d PATH]
-  linekin start -i IFACE -a IPV6[%IFACE] -p PIN [--local IPV6] [-d PATH]
-    stdin: status | request supplier|receiver | approve ID supplier|receiver yes|no | cancel ID | stop
-  linekin serve -i IFACE -a IPV6[%IFACE] -p PIN [--local IPV6]
-    [--allow supplier|receiver] [-d PATH]
-
-Options: -i/--interface, -a/--peer, -p/--pin, -d/--data-dir, -t/--timeout.
-Previous command names remain available as aliases.
-
-Sharing network configuration in the standalone CLI requires Linux.
-Pairing requires comparing and typing the six-digit code on both devices.
-";
+mod automatic;
+mod baseline;
+mod help;
 
 type Options<'a> = HashMap<&'a str, &'a str>;
 
@@ -191,7 +173,12 @@ fn install_signal_handlers() -> io::Result<()> {
     Ok(())
 }
 
-fn run_session(handle: &SharingHandle, service: bool, allowed: Option<Role>) -> Result<(), String> {
+fn run_session(
+    handle: &SharingHandle,
+    service: bool,
+    allowed: Option<Role>,
+    language: help::Language,
+) -> Result<(), String> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "READY")
         .and_then(|_| stdout.flush())
@@ -205,6 +192,10 @@ fn run_session(handle: &SharingHandle, service: bool, allowed: Option<Role>) -> 
             if connected != status.connected {
                 connected = status.connected;
                 eprintln!("connected={connected}");
+            }
+            if status.disconnected && !status.restoring && status.rollback_error.is_none() {
+                eprintln!("Connection interrupted");
+                break;
             }
             if let Some((id, role)) = status.request.filter(|_| status.awaiting_approval) {
                 if previous != Some(id) {
@@ -231,11 +222,26 @@ fn run_session(handle: &SharingHandle, service: bool, allowed: Option<Role>) -> 
         while !STOP.load(Ordering::Relaxed) {
             let line = match receiver.recv_timeout(interval) {
                 Ok(line) => line.map_err(|error| error.to_string())?,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let status = handle.status().map_err(|error| error.to_string())?;
+                    if status.disconnected && !status.restoring && status.rollback_error.is_none() {
+                        writeln!(stdout, "Connection interrupted")
+                            .and_then(|_| stdout.flush())
+                            .map_err(|error| error.to_string())?;
+                        break;
+                    }
+                    continue;
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             if line.trim() == "stop" {
                 break;
+            }
+            if line.trim() == "help" {
+                writeln!(stdout, "{}", help::session(language))
+                    .and_then(|_| stdout.flush())
+                    .map_err(|error| error.to_string())?;
+                continue;
             }
             match command(handle, &line) {
                 Ok(value) => writeln!(stdout, "OK {value}"),
@@ -257,7 +263,7 @@ fn confirm_pairing(code: &str) -> io::Result<bool> {
     Ok(input.trim() == code)
 }
 
-fn peer_command(action: &str, args: &[&str]) -> Result<(), String> {
+fn peer_command(action: &str, args: &[&str], language: help::Language) -> Result<(), String> {
     let service = action == "serve";
     let session = action == "start" || service;
     if service && !cfg!(target_os = "linux") {
@@ -270,6 +276,18 @@ fn peer_command(action: &str, args: &[&str]) -> Result<(), String> {
     let opts = options(args, &allowed)?;
     let directory = data_dir(&opts)?;
     let interface = required(&opts, "--interface")?;
+    if action == "start" && !opts.contains_key("--peer") && !opts.contains_key("--pin") {
+        if !io::stdin().is_terminal() {
+            return Err("automatic start requires an interactive terminal".into());
+        }
+        install_signal_handlers().map_err(|error| error.to_string())?;
+        let _owner = OwnerLock::acquire(&directory)?;
+        let local = opts
+            .get("--local")
+            .map(|value| endpoint(value, interface))
+            .transpose()?;
+        return automatic::run(&directory, interface, local, language);
+    }
     let peer = endpoint(required(&opts, "--peer")?, interface)?;
     let pin: CertificatePin = required(&opts, "--pin")?
         .parse()
@@ -303,39 +321,45 @@ fn peer_command(action: &str, args: &[&str]) -> Result<(), String> {
     }
     let index = linekin_core::interface_index(interface)?;
     if session {
-        let identity = Arc::new(linekin_core::production_identity(&directory)?);
-        if identity.pin() == pin {
-            return Err("peer pin equals local identity".into());
-        }
-        linekin_core::discovery::ensure_responder(interface, local, identity.pin())
+        let mut baseline = baseline::Baseline::default();
+        let result = (|| -> Result<(), String> {
+            baseline.select(interface)?;
+            let identity = Arc::new(linekin_core::production_identity(&directory)?);
+            if identity.pin() == pin {
+                return Err("peer pin equals local identity".into());
+            }
+            linekin_core::discovery::ensure_responder(interface, local, identity.pin())
+                .map_err(|error| error.to_string())?;
+            let handle = SharingHandle::start(Config {
+                local_profile: Some(pairing::device_profile(interface)?),
+                local: SocketAddrV6::new(local, 0, 0, index).into(),
+                expected_peer: peer.into(),
+                connect_to: (identity.pin().to_string() < pin.to_string())
+                    .then(|| SocketAddrV6::new(peer, SHARING_PORT, 0, index).into()),
+                interface: interface.to_owned(),
+                identity,
+                trusted_pin: pin,
+                trace: None,
+            })
             .map_err(|error| error.to_string())?;
-        let handle = SharingHandle::start(Config {
-            local_profile: Some(pairing::device_profile()),
-            local: SocketAddrV6::new(local, 0, 0, index).into(),
-            expected_peer: peer.into(),
-            connect_to: (identity.pin().to_string() < pin.to_string())
-                .then(|| SocketAddrV6::new(peer, SHARING_PORT, 0, index).into()),
-            interface: interface.to_owned(),
-            identity,
-            trusted_pin: pin,
-            trace: None,
-        })
-        .map_err(|error| error.to_string())?;
-        let result = run_session(&handle, service, allowed_role);
-        loop {
-            match handle.stop() {
-                Ok(()) => break,
-                Err(SessionError::Stopped) => {
-                    return result.and(Err(
-                        "sharing worker stopped before rollback could be verified".into(),
-                    ));
-                }
-                Err(error) => {
-                    eprintln!("rollback retry: {error}");
-                    thread::sleep(Duration::from_secs(1));
+            let result = run_session(&handle, service, allowed_role, language);
+            loop {
+                match handle.stop() {
+                    Ok(()) => break,
+                    Err(SessionError::Stopped) => {
+                        return result.and(Err(
+                            "sharing worker stopped before rollback could be verified".into(),
+                        ));
+                    }
+                    Err(error) => {
+                        eprintln!("rollback retry: {error}");
+                        thread::sleep(Duration::from_secs(1));
+                    }
                 }
             }
-        }
+            result
+        })();
+        baseline.clear();
         return result;
     }
 
@@ -366,9 +390,22 @@ fn print_json(value: &impl serde::Serialize) -> Result<(), String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
-    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let (language, args) = help::parse_args(args)?;
+    if args.is_empty()
+        || args
+            .last()
+            .is_some_and(|arg| matches!(*arg, "--help" | "-h"))
+    {
+        let command = if args.is_empty() {
+            &args[..]
+        } else {
+            &args[..args.len() - 1]
+        };
+        let topic = help::topic(command).ok_or("unknown command; run linekin --help")?;
+        println!("{}", help::render(topic, language));
+        return Ok(());
+    }
     match args.as_slice() {
-        [] | ["--help" | "-h"] => print!("{HELP}"),
         ["version" | "--version" | "-V"] => println!("linekin {}", env!("CARGO_PKG_VERSION")),
         ["info", rest @ ..] | ["device", "info", rest @ ..] => {
             let opts = options(rest, &["--json"])?;
@@ -462,7 +499,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         [action @ ("pair" | "connect" | "start" | "serve"), rest @ ..]
         | ["session", action @ ("start" | "serve"), rest @ ..] => {
-            return peer_command(action, rest);
+            return peer_command(action, rest, language);
         }
         _ => return Err("unknown command; run linekin --help".into()),
     }
@@ -559,7 +596,7 @@ mod tests {
             (
                 "start -i en4",
                 "session start --interface en4",
-                "missing --peer",
+                "automatic start requires an interactive terminal",
             ),
             (
                 "serve -i en4 -a",

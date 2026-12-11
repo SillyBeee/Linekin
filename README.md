@@ -61,6 +61,8 @@ cargo test --workspace --locked
 
 ### CLI
 
+帮助根据系统语言显示中文或英文，可用 `--lang zh` 或 `--lang en` 切换。各命令支持 `--help`，持续会话中输入 `help` 查看交互命令。
+
 独立 CLI 二进制为 `target/debug/linekin`，可在未安装桌面应用的机器上运行。默认读取当前用户的 Linekin 身份与信任记录。Linux 使用 `$XDG_DATA_HOME/app.linekin.desktop` 或 `~/.local/share/app.linekin.desktop`，macOS 使用 `~/Library/Application Support/app.linekin.desktop`。自定义目录可通过 `-d`（`--data-dir`）或 `LINEKIN_DATA_DIR` 指定。GUI 和 CLI 共用身份时，先退出正在运行并持有该身份的进程。设备和接口诊断、信任列表可同时读取。
 
 ```sh
@@ -73,6 +75,10 @@ target/debug/linekin peers
 ```
 
 连接 USB 后，两端同时执行 `linekin scan -i IFACE`，也可以由一端在桌面应用中发起扫描。用发现结果中的对端 IPv6 和 PIN，在两端执行 `linekin pair -i IFACE -a PEER_IPV6 -p PEER_PIN`，或在桌面端选择该设备。比较两端显示的同组六位数字，再分别确认。已信任设备可用 `linekin connect -i IFACE -a PEER_IPV6 -p PEER_PIN` 重新认证。可用 `linekin forget PEER_PIN` 撤销信任。原有多级命令和长参数仍可使用。
+
+Linux CLI 会为选定的用户态 NCM 接口准备临时 IPv4 直连配置，退出会话后恢复原状态。需要 NetworkManager 网络控制权限。
+
+在交互终端运行 `linekin start -i IFACE` 即可持续发现对端。唯一可信设备自动连接，首次配对选择设备并在双方确认相同的六位码。短暂意外断线时会在约 15 秒内尝试重连，主动退出、接口变化或重连超时后显示连接中断。共享身份时请先退出 GUI。也可以显式指定地址和 PIN。
 
 Linux 上，两端用同样的接口与对端参数运行 `linekin start`，也可以让一端使用桌面端。CLI 的 `status` 会显示连接状态、审批状态和请求 ID。用 `request supplier` 提议供网，或用 `request receiver` 请求对端供网。接收请求的一端用 `approve ID supplier|receiver yes|no` 回复，角色填写该端在 `status` 中看到的角色。用 `cancel ID` 取消请求，用 `stop` 结束会话并恢复网络。关闭标准输入、Ctrl-C 和 SIGTERM 也会触发会话清理。
 
