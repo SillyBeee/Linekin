@@ -13,15 +13,30 @@
 
 ## 项目简介
 
-Linekin 是一款面向 macOS、Windows 和 Linux 的桌面工具，目标是通过支持主机间组网的 Thunderbolt / USB4 链路连接两台电脑。普通 USB-C 端口和线材的外形相同，能否建立直连取决于两端硬件、线材和操作系统的支持。
+Linekin 提供桌面应用和独立 CLI，可通过 USB 网络接口连接 macOS、Windows 和 Linux 电脑。配对后，可以仅在两台电脑之间通信，也可以选择由任意一端共享互联网。仅直连时，Linekin 不会为该链路设置默认网关。
 
-桌面端提供三种模式：仅直连、由本机供网、由对端供网。仅直连时不通过该链路设置默认网关。
+普通 USB 数据线直连需要一端作为 USB 主机，另一端能以设备模式提供 USB 网卡（CDC-NCM）。**供网方向可以切换，USB 角色无需交换。** 两台电脑如果都只能作为 USB 主机，仅靠普通 USB-C 数据线无法建立这条链路。
 
 ## 当前进度
 
-macOS 与 Ubuntu 已在 USB CDC-NCM 链路上验证自动发现、配对和已信任设备重连。Ubuntu 有多个候选接口时，如果只有一个接口链路已激活且有 IPv6 链路本地地址，桌面端会自动选择它；如果仍无法唯一确定，请在界面选择接口。
+### 普通 USB 数据线支持矩阵
 
-界面显示“已发现 USB 对端”表示发现成功；“安全连接已建立 · 仅 USB 直连”表示两端已连接，但未共享互联网。双向供网与失败回滚已有实现；发现成功不能替代 DNS、HTTPS 或取消后恢复的真机验收。Windows 互通与安装包发布仍待验证。
+| 设备组合 | 直连与配对 | 双向供网 | 测试条件与限制 |
+| --- | --- | --- | --- |
+| Windows 11 ↔ Linux（Steam Deck） | ✅ CLI 已验证 | ✅ CLI 已验证 | A-to-C 数据线，Windows 使用内置 `UsbNcm`，Deck 开启 DRD 并手动配置 `g_ncm` |
+| macOS ↔ Linux（Ubuntu） | ✅ 已验证 | ✅ 双向已实测 | 普通 C-to-C 数据线。新版 [用户态 NCM 后端](packaging/linux-ncm/README.md) 的双向供网仍需复测 |
+| macOS ↔ Windows 11 | ✅ CLI 已验证 | 两个方向均待验证 | 测试机开启了测试签名模式并安装了 [Apple NCM 候选驱动](tools/windows-ncm/README.md)，尚无正式签名安装包 |
+| Linux ↔ Linux | 待验证 | 待验证 | 需一端支持 USB 设备模式并提供 NCM 网卡 |
+| macOS ↔ macOS | 待验证 | 待验证 | 尚未确认普通 USB 线下能否建立 NCM 链路 |
+| Windows ↔ Windows | 暂不支持 | 暂不支持 | 尚未实现 Windows 设备端 NCM |
+
+“双向供网”表示两端轮流提供互联网连接。实测结果仅适用于对应的设备、软件版本和配置。
+
+- **macOS ↔ Ubuntu**（2026-12-07）：两个方向均通过 USB 验证了 DHCP、DNS 和 HTTPS。Mac 供网时，控制连接中断后两端自动恢复；Ubuntu 供网时，Mac 曾因授权超时未能自动恢复网络。
+- **macOS ↔ Windows 11**（2026-12-11）：两端通过 USB 互相 ping 通 IPv6 链路本地地址。CLI 完成了双向发现、六位码配对和免码重连，两端均显示 `connected=true mode=Direct`。这次测试只验证了安全直连，Mac 给 Windows 供网和 Windows 给 Mac 供网均待实测。
+- **Windows 11 ↔ Steam Deck**（2026-12-14）：两个方向均通过 USB 访问了 HTTPS，取消共享后两端恢复原网络。Deck 供网需提供 `dnsmasq`；Deck 接收时 Wi-Fi 仍优先，测试请求显式绑定了 USB 网卡。该组合的桌面端共享和自动部署仍待验证。
+
+详见 [Windows 与 Steam Deck 实测记录](tools/usb-role/README.md) 和 [macOS 与 Ubuntu 用户态 NCM 验收记录](docs/linux-ncm-acceptance.md)。通过 Thunderbolt 或 USB4 建立的主机间网络不在上表范围内。
 
 ## 软件界面
 
@@ -37,7 +52,7 @@ macOS 与 Ubuntu 已在 USB CDC-NCM 链路上验证自动发现、配对和已�
 
 在「设置 → 连接诊断」中，可以依次查看 USB 链路、设备发现和共享 TLS 通道的进度，并核对所选接口、网络后端和两端 IPv4 地址。「设置 → 关于」显示当前应用版本、平台和处理器架构。macOS 版使用系统原生关闭、最小化和全屏按钮。关闭窗口默认将应用隐藏到后台；稍后点击 Dock 中的 Linekin 会重新显示主窗口。
 
-Ubuntu 用户请从已登录的图形桌面启动应用，以便 NetworkManager 使用该桌面会话的授权。地址、连通性与权限排查见[直连链路检查](docs/direct-link-check.md)。
+Ubuntu 用户请从已登录的图形桌面启动应用，以便 NetworkManager 使用该桌面会话的授权。若只有一个已激活的候选接口具有 IPv6 链路本地地址，桌面端会自动选择它；否则请手动选择。地址、连通性与权限排查见[直连链路检查](docs/direct-link-check.md)。
 
 Linux `.deb` 版对新接入的 Apple `05ac:1905` 默认使用 [Linekin 用户态 CDC-NCM 后端](packaging/linux-ncm/README.md)，无需临时内核模块。安装前已建立的原生连接不会被立即拆除；要切换，请先停止共享，再拔插 USB。若同时出现两张可用 TAP，请在桌面端选择连接接口。其他 USB 设备不受此策略影响，原生 `cdc_ncm` 保留为回退。之前的[双机验收记录](docs/linux-ncm-acceptance.md)验证了用户态数据通路，不等同于新版安装流程的真机验收。
 
@@ -80,9 +95,9 @@ Linux CLI 会为选定的用户态 NCM 接口准备临时 IPv4 直连配置，�
 
 在交互终端运行 `linekin start -i IFACE` 即可持续发现对端。唯一可信设备自动连接，首次配对选择设备并在双方确认相同的六位码。短暂意外断线时会在约 15 秒内尝试重连，主动退出、接口变化或重连超时后显示连接中断。共享身份时请先退出 GUI。也可以显式指定地址和 PIN。
 
-Linux 上，两端用同样的接口与对端参数运行 `linekin start`，也可以让一端使用桌面端。CLI 的 `status` 会显示连接状态、审批状态和请求 ID。用 `request supplier` 提议供网，或用 `request receiver` 请求对端供网。接收请求的一端用 `approve ID supplier|receiver yes|no` 回复，角色填写该端在 `status` 中看到的角色。用 `cancel ID` 取消请求，用 `stop` 结束会话并恢复网络。关闭标准输入、Ctrl-C 和 SIGTERM 也会触发会话清理。
+在 Linux 和 Windows 上，分别用本机接口和对端参数运行 `linekin start`，也可以让一端使用桌面端。CLI 的 `status` 会显示连接状态、审批状态和请求 ID。用 `request supplier` 提议供网，或用 `request receiver` 请求对端供网。接收请求的一端用 `approve ID supplier|receiver yes|no` 回复，角色填写该端在 `status` 中看到的角色。用 `cancel ID` 取消请求，用 `stop` 结束会话并恢复网络。关闭标准输入也会触发会话清理。Linux 还支持通过 Ctrl-C 或 SIGTERM 结束会话并清理配置。
 
-macOS 的 CLI 可完成诊断、发现、配对和可信认证。实际供网与接收需要桌面应用内的系统授权组件。Windows CLI 和桌面端已接入 USB / Thunderbolt / USB4 网卡枚举、IPv6 发现、配对和安全直连，已在一台 Windows 测试机上通过 Apple USB CDC-NCM 候选驱动验证与 Mac 的 CLI 双向发现、六位码配对、免码连接和直连会话。Windows 协同供网及正式签名驱动的安装交付仍待完成。
+macOS 的 CLI 可完成诊断、发现、配对和可信认证。供网与接收需要桌面应用内的系统授权组件。Windows 通过系统的 Internet 连接共享（ICS）供网，通过 DHCP 接收网络，更改网络配置时可能提示管理员授权。
 
 #### Debian / Ubuntu 安装 CLI 和用户态 NCM
 
@@ -109,17 +124,16 @@ sudo scripts/install-linux-cli-service.sh target/release/linekin IFACE PEER_IPV6
 
 安装器启用 `linekin-cli.service`。末尾角色限制服务接受的本机角色，可填 `supplier` 或 `receiver`。省略角色时，服务只维持可信直连通道并拒绝共享请求。用 `journalctl -u linekin-cli.service` 查看连接和审批日志，用 `sudo systemctl disable --now linekin-cli.service` 停用服务。
 
-### Ubuntu：不依赖开发服务器的 GUI 与 headless
+### Ubuntu 离线构建桌面端
 
 在仓库根目录执行。先安装系统依赖并缓存锁文件指定的 Cargo 依赖；`--offline` 不会下载缺失的依赖。如果前端在另一台机器构建，请同步整个最新的 `apps/desktop/dist`，不要只复制 HTML 或与旧资源混合。
 
 ```sh
 pnpm --filter @linekin/desktop build
 cargo build --offline --locked --target-dir target/offline-gui -p linekin-desktop --bin linekin-desktop --features tauri/custom-protocol
-cargo build --offline --locked --target-dir target/headless -p linekin-desktop --bin linekin-desktop
 ```
 
-在图形会话中启动 `target/offline-gui/debug/linekin-desktop`。headless 使用另一个输出目录，避免覆盖 GUI；运行 `target/headless/debug/linekin-desktop --headless-sharing`（不附参数）仅打印用法。
+在图形会话中启动 `target/offline-gui/debug/linekin-desktop`。
 
 只验证发现时，无需点击供网按钮。用 `ip -6 -o addr show scope link` 核对界面显示的接口与地址，再运行 `ss -6 -uanp`：查找同一 `linekin-desktop` PID 的 UDP `43951` 发现端口和绑定到 `%接口名` 的扫描套接字。扫描套接字可能短暂出现；单独看到 `[::]:43951` 不能证明选择了哪张网卡。
 
