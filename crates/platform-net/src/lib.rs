@@ -446,15 +446,24 @@ fn linux_only() -> Result<(), NetworkError> {
 #[derive(Debug, PartialEq, Eq)]
 enum Device {
     Native(PathBuf),
+    Gadget(String, u32),
     // The daemon can recreate a TAP with the same name; never restore across generations.
     Tap(u32),
 }
 
 fn ncm_device(name: &str) -> Result<Device, NetworkError> {
-    resolve_at(std::path::Path::new("/sys/class/net"), name)
+    resolve_at(
+        std::path::Path::new("/sys/class/net"),
+        name,
+        std::path::Path::new("/run/linekin-gadget/link"),
+    )
 }
 
-fn resolve_at(net: &std::path::Path, name: &str) -> Result<Device, NetworkError> {
+fn resolve_at(
+    net: &std::path::Path,
+    name: &str,
+    link: &std::path::Path,
+) -> Result<Device, NetworkError> {
     let invalid = || NetworkError::InvalidInterface(name.to_owned());
     if name.is_empty()
         || name.len() > 15
@@ -482,6 +491,25 @@ fn resolve_at(net: &std::path::Path, name: &str) -> Result<Device, NetworkError>
             .canonicalize()
             .map(Device::Native)
             .map_err(|_| invalid());
+    }
+    if let Ok(record) = fs::read_to_string(link) {
+        let mut fields = record.lines();
+        if fields.next() == Some(name) {
+            let index: u32 = fields
+                .next()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(invalid)?;
+            let udc = fields.next().ok_or_else(invalid)?;
+            let mac = fields.next().ok_or_else(invalid)?;
+            if index > 0
+                && !udc.is_empty()
+                && fields.next().is_none()
+                && fs::read_to_string(interface.join("ifindex"))?.trim() == index.to_string()
+                && fs::read_to_string(interface.join("address"))?.trim() == mac
+            {
+                return Ok(Device::Gadget(udc.to_owned(), index));
+            }
+        }
     }
     if !matches!(name, "lk-ncm0" | "lk-ncm2") {
         return Err(invalid());
@@ -737,6 +765,25 @@ mod tests {
     }
 
     #[test]
+    fn gadget_must_match_the_live_interface_generation() {
+        let root = std::env::temp_dir().join(format!("linekin-gadget-test-{}", std::process::id()));
+        let dir = root.join("usb0");
+        fs::create_dir_all(&dir).unwrap();
+        let link = root.join("link");
+        let resolve = || resolve_at(&root, "usb0", &link);
+        fs::write(dir.join("ifindex"), "42\n").unwrap();
+        fs::write(dir.join("address"), "02:01:02:03:04:05\n").unwrap();
+        fs::write(&link, "usb0\n42\nudc0\n02:01:02:03:04:05\n").unwrap();
+        assert_eq!(resolve().unwrap(), Device::Gadget("udc0".into(), 42));
+        fs::write(dir.join("ifindex"), "43").unwrap();
+        assert!(resolve().is_err());
+        fs::write(dir.join("ifindex"), "42").unwrap();
+        fs::write(dir.join("address"), "02:01:02:03:04:06").unwrap();
+        assert!(resolve().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn only_accepts_partner_taps_and_distinguishes_recreated_devices() {
         let root = std::env::temp_dir().join(format!("linekin-tap-test-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
@@ -747,15 +794,21 @@ mod tests {
             write("tun_flags", "0x1002\n");
             write("ifindex", "42\n");
             write("ifalias", "unrelated\n");
-            assert!(resolve_at(&root, name).is_err());
+            assert!(resolve_at(&root, name, &root.join("link")).is_err());
             write("ifalias", "linekin:cdc-ncm:05ac:1905\n");
             if matches!(name, "lk-ncm0" | "lk-ncm2") {
-                assert_eq!(resolve_at(&root, name).unwrap(), Device::Tap(42));
+                assert_eq!(
+                    resolve_at(&root, name, &root.join("link")).unwrap(),
+                    Device::Tap(42)
+                );
                 write("ifindex", "43\n");
-                assert_eq!(resolve_at(&root, name).unwrap(), Device::Tap(43));
+                assert_eq!(
+                    resolve_at(&root, name, &root.join("link")).unwrap(),
+                    Device::Tap(43)
+                );
                 write("tun_flags", "0x1001\n");
             }
-            assert!(resolve_at(&root, name).is_err());
+            assert!(resolve_at(&root, name, &root.join("link")).is_err());
         }
         fs::remove_dir_all(root).unwrap();
     }
