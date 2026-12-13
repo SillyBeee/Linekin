@@ -7,6 +7,8 @@ pub mod sharing_session;
 pub mod trust;
 #[cfg(windows)]
 mod windows_net;
+#[cfg(windows)]
+mod windows_sharing;
 
 use link_core::pairing::{CertificatePin, PairingIdentity};
 use std::{

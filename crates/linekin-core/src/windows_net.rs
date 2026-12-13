@@ -7,6 +7,7 @@ use std::{os::windows::process::CommandExt, process::Command};
 pub(crate) struct Adapter {
     pub name: String,
     pub index: u32,
+    pub guid: String,
     active: bool,
     addresses: Vec<String>,
 }
@@ -28,6 +29,7 @@ $addresses = if ($adapters.Count) {
 $rows = @(foreach ($adapter in $adapters) {
     @{
         name = $adapter.Name
+        guid = ([guid]$adapter.InterfaceGuid).ToString("D")
         index = [uint32]$adapter.ifIndex
         active = ($adapter.Status -eq 'Up')
         addresses = @($addresses | Where-Object InterfaceIndex -eq $adapter.ifIndex |

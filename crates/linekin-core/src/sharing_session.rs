@@ -228,7 +228,7 @@ pub struct SharingHandle {
 impl SharingHandle {
     pub fn start(config: Config) -> Result<Self, SessionError> {
         Self::start_with_platform(config, new_network, || {
-            if cfg!(target_os = "linux") {
+            if cfg!(any(target_os = "linux", windows)) {
                 Ok(())
             } else {
                 Err("standalone network configuration requires Linux".into())
@@ -271,11 +271,6 @@ impl SharingHandle {
         }
     }
     pub fn request(&self, role: Role) -> Result<SessionRequestId, SessionError> {
-        if cfg!(windows) {
-            return Err(SessionError::Unsupported(
-                "Windows supports direct sessions only",
-            ));
-        }
         if role == Role::Supplier {
             (self.supplier_availability)().map_err(SessionError::Worker)?;
         }
@@ -442,7 +437,9 @@ type SupplierAvailability = fn() -> Result<(), String>;
 fn new_network(interface: &str, _mode: LocalMode) -> Result<Box<dyn NetworkOps>, String> {
     #[cfg(target_os = "linux")]
     return Ok(Box::new(LinuxNetwork::begin(interface)?));
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    return Ok(Box::new(crate::windows_sharing::WindowsNetwork::begin(interface)?));
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = interface;
         Err("standalone network configuration requires Linux".into())
@@ -502,7 +499,6 @@ struct Dispatcher<T: Transport> {
     network: Option<Box<dyn NetworkOps>>,
     network_factory: NetworkFactory,
     supplier_availability: SupplierAvailability,
-    direct_only: bool,
     transport: T,
     interface: String,
     preparing_platform: Option<RequestId>,
@@ -534,8 +530,7 @@ impl<T: Transport> Dispatcher<T> {
                         self.generation,
                         format_args!("ask_approval id={id:?} role={role:?}"),
                     );
-                    if self.direct_only
-                        || (role == Role::Supplier && (self.supplier_availability)().is_err())
+                    if role == Role::Supplier && (self.supplier_availability)().is_err()
                     {
                         let reject = self.machine.approve(id, false, now);
                         self.handle(reject, now);
@@ -956,7 +951,6 @@ fn run_worker(
                     network: None,
                     network_factory,
                     supplier_availability,
-                    direct_only: cfg!(windows),
                     transport,
                     interface: config.interface.clone(),
                     preparing_platform: None,
@@ -1287,7 +1281,6 @@ mod tests {
             .unwrap(),
             network: None,
             supplier_availability: || Ok(()),
-            direct_only: false,
             network_factory: |_, _| {
                 Ok(Box::new(FakeNetwork {
                     events: Default::default(),
