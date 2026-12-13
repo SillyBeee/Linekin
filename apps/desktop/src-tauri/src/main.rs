@@ -497,8 +497,6 @@ mod sharing_session;
 mod connection_trace;
 
 fn supplier_capability() -> Result<(), String> {
-    #[cfg(windows)]
-    return Err("Windows 当前支持安全直连，协同供网暂不可用".into());
     #[cfg(target_os = "macos")]
     static CHECK: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     #[cfg(target_os = "macos")]
@@ -507,7 +505,7 @@ fn supplier_capability() -> Result<(), String> {
             .get_or_init(|| mac_supplier::supplier_availability().map(|_| ()))
             .clone();
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(target_os = "macos"))]
     {
         Ok(())
     }
