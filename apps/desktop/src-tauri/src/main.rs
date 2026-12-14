@@ -88,8 +88,20 @@ fn setup_desktop_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Er
     let quit = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &hide, &connect, &quit])?;
     let icon = app.default_window_icon().cloned().ok_or("缺少 Linekin 应用图标")?;
+    #[cfg(target_os = "macos")]
+    let icon = {
+        // The app artwork has a white glyph on a dark tile. Keep only the
+        // glyph coverage so AppKit can tint it for the current menu bar.
+        let mut mask = icon.rgba().to_vec();
+        for pixel in mask.chunks_exact_mut(4) {
+            let coverage = (u16::from(pixel[0].saturating_sub(48)) * 255 / 207)
+                * u16::from(pixel[3]) / 255;
+            pixel.copy_from_slice(&[0, 0, 0, coverage as u8]);
+        }
+        tauri::image::Image::new_owned(mask, icon.width(), icon.height())
+    };
     let builder = TrayIconBuilder::new()
-        .icon(icon)
+        .icon_templated(icon)
         .tooltip("Linekin")
         .menu(&menu)
         .on_menu_event(|app, event| match event.id().as_ref() {
