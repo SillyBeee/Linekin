@@ -57,3 +57,11 @@ export function canReconnect(status: ReconnectState, name: string, trustedPin: s
   // Never replace a stopped peer with a different identity or interface.
   return replies === 1 && status.interface === name && status.peerPin === trustedPin;
 }
+
+// A cached TLS snapshot must not enable sharing on an absent or different link.
+export function liveSharingStatus<T extends { connected: boolean; interface?: string | null; disconnected?: boolean }>(
+  status: T, name: string, localV6: string | undefined, error: string,
+): T {
+  if (!status.connected || (localV6 && !error && status.interface === name)) return status;
+  return { ...status, connected: false, disconnected: true };
+}

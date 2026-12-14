@@ -10,7 +10,7 @@ import SystemMark from "./SystemMark";
 import "./diagnostics-layout.css";
 import AboutPage from "./AboutPage";
 import { LanguageProvider, Localize, ThemeProvider, useTheme, translate, useLanguage, type Language } from "./i18n";
-import { backendLabel, canReconnect, linkLocalV6, resolveUsbLink, type UsbLink } from "./usbLink";
+import { backendLabel, canReconnect, linkLocalV6, liveSharingStatus, resolveUsbLink, type UsbLink } from "./usbLink";
 import { initialTheme, resolveTheme, themeStorageKey, type ThemePreference } from "./theme";
 
 const brandLogo = new URL("../src-tauri/icons/icon.png", import.meta.url).href;
@@ -90,8 +90,9 @@ function PairingForm({ device, addresses, interfaceName, peer, setPeer }: { devi
   const language = useLanguage();
   const [candidates, setCandidates] = useState<DiscoveredCandidate[]>([]); const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [scanError, setScanError] = useState(""); const [comparisonCode, setComparisonCode] = useState("");
   const [connectionEvent, setConnectionEvent] = useState<ConnectionStageEvent>(); const [phaseSince, setPhaseSince] = useState<number>(); const [clock, setClock] = useState(Date.now());
-  const [sharingStatus, setSharingStatus] = useState<SharingStatus>(emptySharingStatus); const [sharingStatusError, setSharingStatusError] = useState(""); const [statusRefresh, setStatusRefresh] = useState(0);
+  const [snapshot, setSharingStatus] = useState<SharingStatus>(emptySharingStatus); const [sharingStatusError, setSharingStatusError] = useState(""); const [statusRefresh, setStatusRefresh] = useState(0);
   const preferredPin = useRef<string | undefined>(undefined); const reconnectAfter = useRef(0); const inFlight = useRef(false); const mounted = useRef(true); const localV6 = linkLocalV6(addresses);
+  const sharingStatus = liveSharingStatus(snapshot, interfaceName, localV6, sharingStatusError);
   const currentAttempt = useRef({ id: "", seq: -1 }); const retiredAttempts = useRef(new Set<string>()); const operationOpen = useRef(false); const operationPeerPin = useRef<string | undefined>(undefined); const autoReconnectPaused = useRef(false); const wasConnected = useRef(false); const generation = useRef(0); const latestStatus = useRef(sharingStatus); latestStatus.current = sharingStatus;
   useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const refreshSharingStatus = () => setStatusRefresh(value => value + 1);
@@ -222,8 +223,8 @@ function PairingForm({ device, addresses, interfaceName, peer, setPeer }: { devi
   const shareConnected = sharingStatus.connected;
   const shareReconnecting = !sharingStatus.disconnected && !shareConnected && (sharingStatus.reconnecting || connectionEvent?.stage === "retrying" || wasConnected.current || Boolean(connectionEvent?.stage === "sharing_starting" && connectionEvent.outcome === "retrying"));
   const shareConnecting = !shareConnected && !shareFailed && !shareReconnecting && (busy || Boolean(peer && (connectionEvent?.stage === "sharing_starting" || connectionEvent?.stage === "trust_saved")));
-  const shareLabel = shareConnected ? "共享 TLS 已连接" : sharingStatus.disconnected ? "连接已中断" : shareFailed ? "共享 TLS 连接失败" : shareReconnecting ? "共享 TLS 重连中" : shareConnecting ? "正在建立共享 TLS" : "共享通道未连接";
-  const eventLabel = shareConnected ? "身份已配对" : sharingStatus.disconnected ? "连接已中断" : connectionEvent ? stageLabels[connectionEvent.stage] ?? connectionEvent.message ?? "连接处理中" : busy ? (comparisonCode ? "等待核对并批准安全码" : "正在建立 TLS 配对") : peer ? "身份已配对" : "尚未开始 TLS 配对";
+  const shareLabel = !linkReady ? "共享通道未连接" : shareConnected ? "共享 TLS 已连接" : sharingStatus.disconnected ? "连接已中断" : shareFailed ? "共享 TLS 连接失败" : shareReconnecting ? "共享 TLS 重连中" : shareConnecting ? "正在建立共享 TLS" : "共享通道未连接";
+  const eventLabel = shareConnected ? "身份已配对" : sharingStatus.disconnected ? "连接已中断" : connectionEvent?.stage === "sharing_connected" ? "身份已配对" : connectionEvent ? stageLabels[connectionEvent.stage] ?? connectionEvent.message ?? "连接处理中" : busy ? (comparisonCode ? "等待核对并批准安全码" : "正在建立 TLS 配对") : peer ? "身份已配对" : "尚未开始 TLS 配对";
   const elapsed = phaseSince === undefined ? "" : `${Math.floor(Math.max(0, clock - phaseSince) / 60000).toString().padStart(2, "0")}:${(Math.floor(Math.max(0, clock - phaseSince) / 1000) % 60).toString().padStart(2, "0")}`;
   const retryAvailable = !shareConnected && (Boolean(sharingStatus.disconnected) || Boolean(sharingStatus.lastError) || Boolean(connectionEvent?.retryable && (connectionEvent.stage === "failed" || connectionEvent.outcome === "failed")));
   const discoveredText = sharingStatus.disconnected ? "连接已中断" : scanError ? "自动发现失败" : candidates.length ? "已发现 USB 对端" : localV6 ? "正在自动发现对端" : "等待 USB 链路";

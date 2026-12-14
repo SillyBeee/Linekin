@@ -374,6 +374,9 @@ trait Transport {
     }
     fn send(&mut self, message: Message) -> io::Result<()>;
     fn receive(&mut self) -> io::Result<Option<Message>>;
+    fn receive_direct(&mut self) -> io::Result<Option<Message>> {
+        self.receive()
+    }
 }
 impl Transport for SharingTransport {
     fn goodbye(&mut self) -> io::Result<()> {
@@ -385,6 +388,9 @@ impl Transport for SharingTransport {
     fn receive(&mut self) -> io::Result<Option<Message>> {
         SharingTransport::receive(self, IO_TICK)
     }
+    fn receive_direct(&mut self) -> io::Result<Option<Message>> {
+        SharingTransport::receive_direct(self, IO_TICK)
+    }
 }
 
 pub use platform_net::{LocalMode, NetworkOps, ROLLBACK_VERIFICATION_TIMED_OUT};
@@ -393,9 +399,13 @@ type SupplierAvailability = fn() -> Result<(), String>;
 
 fn new_network(interface: &str, _mode: LocalMode) -> Result<Box<dyn NetworkOps>, String> {
     #[cfg(target_os = "linux")]
-    return Ok(Box::new(platform_net::linux::LinuxNetwork::begin(interface)?));
+    return Ok(Box::new(platform_net::linux::LinuxNetwork::begin(
+        interface,
+    )?));
     #[cfg(windows)]
-    return Ok(Box::new(platform_net::windows::WindowsNetwork::begin(interface)?));
+    return Ok(Box::new(platform_net::windows::WindowsNetwork::begin(
+        interface,
+    )?));
     #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = interface;
@@ -485,8 +495,7 @@ impl<T: Transport> Dispatcher<T> {
                         self.generation,
                         format_args!("ask_approval id={id:?} role={role:?}"),
                     );
-                    if role == Role::Supplier && (self.supplier_availability)().is_err()
-                    {
+                    if role == Role::Supplier && (self.supplier_availability)().is_err() {
                         let reject = self.machine.approve(id, false, now);
                         self.handle(reject, now);
                         self.set_error("local supplier is unavailable".into());
@@ -778,6 +787,18 @@ impl<T: Transport> Dispatcher<T> {
     }
 }
 
+// TCP may stay established after unplug. Never reuse an IPv6 scope just
+// because a replacement USB interface has the same name and address.
+fn link_lost(interface: &str, local: SocketAddr) -> bool {
+    match local {
+        SocketAddr::V6(local) if local.ip().is_unicast_link_local() => {
+            crate::interface_index(interface).ok() != Some(local.scope_id())
+                || crate::interface_address(interface, Some(*local.ip()), Duration::ZERO).is_err()
+        }
+        _ => false,
+    }
+}
+
 fn run_worker(
     config: Config,
     direction: PeerDirection,
@@ -802,18 +823,7 @@ fn run_worker(
     let mut reconnect_deadline: Option<Instant> = None;
     loop {
         if let Some(deadline) = reconnect_deadline {
-            let link_changed = match config.local {
-                SocketAddr::V6(local) if local.ip().is_unicast_link_local() => {
-                    crate::interface_index(&config.interface).ok() != Some(local.scope_id())
-                        || crate::interface_address(
-                            &config.interface,
-                            Some(*local.ip()),
-                            Duration::ZERO,
-                        )
-                        .is_err()
-                }
-                _ => false,
-            };
+            let link_changed = link_lost(&config.interface, config.local);
             if Instant::now() >= deadline || link_changed {
                 if let Ok(mut s) = status.lock() {
                     s.reconnecting = false;
@@ -913,7 +923,13 @@ fn run_worker(
                     rollback_retry_policy: RollbackRetryPolicy::new(),
                     status: status.clone(),
                 };
-                let stop = drive(&rx, &mut d, &mut stop_requested, trace.as_ref());
+                let stop = drive(
+                    &rx,
+                    &mut d,
+                    &mut stop_requested,
+                    trace.as_ref(),
+                    config.local,
+                );
                 let actions = d.machine.disconnect();
                 let has_rollback = actions.iter().any(|a| matches!(a, Action::Rollback(_, _)));
                 d.handle(actions, Instant::now());
@@ -1026,8 +1042,26 @@ fn drive<T: Transport>(
     d: &mut Dispatcher<T>,
     stop: &mut bool,
     connection_trace: &dyn SessionTrace,
+    local: SocketAddr,
 ) -> bool {
+    let mut next_check = Instant::now();
+    let mut missed = false;
     loop {
+        if Instant::now() >= next_check {
+            let lost = link_lost(&d.interface, local);
+            if lost && missed {
+                // Publish before rollback, which can itself block on platform work.
+                d.update(|s| {
+                    s.connected = false;
+                    s.disconnected = true;
+                    s.reconnecting = false;
+                });
+                connection_trace.failure("failed", "USB link lost", true);
+                return false;
+            }
+            missed = lost;
+            next_check = Instant::now() + Duration::from_millis(if lost { 250 } else { 1000 });
+        }
         let command = match rx.recv_timeout(IO_TICK) {
             Ok(command) => Some(command),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -1080,7 +1114,18 @@ fn drive<T: Transport>(
                 }
             }
         }
-        match d.transport.receive() {
+        let idle = d.status.lock().is_ok_and(|s| {
+            s.mode == SessionMode::Direct
+                && s.request.is_none()
+                && !s.restoring
+                && s.rollback_error.is_none()
+        });
+        let received = if idle {
+            d.transport.receive_direct()
+        } else {
+            d.transport.receive()
+        };
+        match received {
             Ok(Some(message)) => d.receive_message(message),
             Ok(None) => {}
             Err(e) => {
@@ -1089,6 +1134,7 @@ fn drive<T: Transport>(
                     &format!("sharing_transport_disconnected: {e}"),
                     true,
                 );
+                d.update(|s| s.connected = false);
                 let peer_ended = link_core::sharing_transport::peer_ended(&e);
                 if peer_ended {
                     d.update(|s| {
@@ -1100,9 +1146,6 @@ fn drive<T: Transport>(
                 }
                 let actions = d.machine.disconnect();
                 d.handle(actions, Instant::now());
-                if let Ok(mut s) = d.status.lock() {
-                    s.connected = false;
-                }
                 return false;
             }
         }
@@ -1254,6 +1297,24 @@ mod tests {
             status,
         }
     }
+    #[test]
+    fn vanished_usb_scope_ends_connected_session_without_waiting_for_tcp() {
+        let (_tx, rx) = mpsc::channel();
+        let mut d = driver();
+        let local = "[fe80::1%4294967295]:42792".parse().unwrap();
+        assert!(!link_lost("test-usb", "[::1]:42792".parse().unwrap()));
+        let mut stop = false;
+        assert!(!drive(
+            &rx,
+            &mut d,
+            &mut stop,
+            &DefaultTrace("test".into()),
+            local
+        ));
+        let status = d.status.lock().unwrap();
+        assert!(status.disconnected && !status.connected && !status.reconnecting);
+    }
+
     fn pending_receiver(d: &mut Dispatcher<FakeTransport>, now: Instant) -> SessionRequestId {
         let wire = RequestId {
             origin: Side::Listener,

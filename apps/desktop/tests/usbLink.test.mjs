@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { backendLabel, canReconnect, resolveUsbLink, selectUsbLink } from '../src/usbLink.ts';
+import { backendLabel, canReconnect, liveSharingStatus, resolveUsbLink, selectUsbLink } from '../src/usbLink.ts';
 
 const native = { interface: 'usb0', userspaceTap: false, active: true, addresses: ['fe80::1/64'] };
 const tap = { ...native, interface: 'lk-ncm0', userspaceTap: true };
@@ -52,4 +52,12 @@ test('a fresh discovery can replace an idle disconnected session only for the sa
     {mode:'localShares'}, {request:{}}, {restoring:true}, {rollbackError:'pending'}]) {
     assert.equal(eligible(change), false);
   }
+});
+
+test('a stale TLS snapshot cannot enable sharing after unplug or an interface switch', () => {
+  const snapshot = { connected: true, interface: 'en3', restoring: true };
+  for (const args of [['en3', undefined, ''], ['en4', 'fe80::1', ''], ['en3', 'fe80::1', 'failed']]) {
+    assert.deepEqual(liveSharingStatus(snapshot, ...args), { ...snapshot, connected: false, disconnected: true });
+  }
+  assert.equal(liveSharingStatus(snapshot, 'en3', 'fe80::1', ''), snapshot);
 });

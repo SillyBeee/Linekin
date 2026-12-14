@@ -197,6 +197,19 @@ impl SharingTransport {
     /// Returns `Ok(None)` if no frame bytes were available before the deadline.
     /// EOF, a partial frame that times out, and malformed input close the channel.
     pub fn receive(&mut self, timeout: Duration) -> io::Result<Option<Message>> {
+        self.receive_with_limit(timeout, PEER_SILENCE_LIMIT)
+    }
+
+    /// Idle direct sessions have no pending platform authorization to wait for.
+    pub fn receive_direct(&mut self, timeout: Duration) -> io::Result<Option<Message>> {
+        self.receive_with_limit(timeout, HEARTBEAT_INTERVAL * 3)
+    }
+
+    fn receive_with_limit(
+        &mut self,
+        timeout: Duration,
+        limit: Duration,
+    ) -> io::Result<Option<Message>> {
         self.set_timeout(timeout)?;
         if self.last_sent.elapsed() >= HEARTBEAT_INTERVAL {
             self.write_frame(&HEARTBEAT, timeout)?;
@@ -212,7 +225,7 @@ impl SharingTransport {
                     decode(frame).map(Some)
                 }
             }
-            Ok(None) if self.last_received.elapsed() >= PEER_SILENCE_LIMIT => Err(io::Error::new(
+            Ok(None) if self.last_received.elapsed() >= limit => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "sharing peer heartbeat expired",
             )),
@@ -441,6 +454,17 @@ mod tests {
         assert_eq!(
             listener.receive(SHORT).unwrap_err().kind(),
             io::ErrorKind::NotConnected
+        );
+    }
+
+    #[test]
+    fn only_idle_direct_sessions_expire_after_three_missed_heartbeats() {
+        let (_dialer, mut listener) = channels();
+        listener.last_received = Instant::now() - HEARTBEAT_INTERVAL * 3;
+        assert!(listener.receive(SHORT).unwrap().is_none());
+        assert_eq!(
+            listener.receive_direct(SHORT).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
         );
     }
 
