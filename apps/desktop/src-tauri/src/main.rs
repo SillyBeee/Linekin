@@ -68,6 +68,8 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        #[cfg(target_os = "linux")]
+        linux_activation::present_x11(&window);
     }
 }
 
@@ -827,6 +829,8 @@ struct PairingControl(
 );
 
 mod auto_pair;
+#[cfg(target_os = "linux")]
+mod linux_activation;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod headless;
 
@@ -1252,6 +1256,15 @@ fn main() {
         }
         return;
     }
+    #[cfg(target_os = "linux")]
+    let activation = match linux_activation::acquire() {
+        Ok(Some(listener)) => Some(listener),
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("Linekin activation unavailable: {error}");
+            None
+        }
+    };
     tauri::Builder::default()
         .manage(NetworkControl::default())
         .manage(PairingControl::default())
@@ -1262,10 +1275,14 @@ fn main() {
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let _ = (window, event);
         })
-        .setup(|_app| {
+        .setup(move |_app| {
             use tauri::Manager;
             let owner = linekin_core::OwnerLock::acquire(&pairing_directory(_app.handle())?)?;
             _app.manage(owner);
+            #[cfg(target_os = "linux")]
+            if let Some(listener) = activation {
+                linux_activation::listen(listener, _app.handle().clone())?;
+            }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 let enabled = load_close_to_tray(&_app.handle());

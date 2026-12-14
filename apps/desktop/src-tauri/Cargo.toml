@@ -19,3 +19,5 @@ linekin-core = { path = "../../../crates/linekin-core" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gio = "0.22"
+gtk = "0.19"
+gdkx11 = "0.19"

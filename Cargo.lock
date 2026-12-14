@@ -2083,7 +2083,9 @@ dependencies = [
 name = "linekin-desktop"
 version = "0.1.0"
 dependencies = [
+ "gdkx11",
  "gio",
+ "gtk",
  "linekin-core",
  "link-core",
  "platform-net",
