@@ -387,58 +387,15 @@ impl Transport for SharingTransport {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LocalMode {
-    Share,
-    Receive,
-}
-/// Explicit rollback contract: dropping is not restoration; caller releases only after `rollback` succeeds.
-pub trait NetworkOps: Send {
-    fn platform_is_pending(&self) -> bool {
-        false
-    }
-    fn poll_platform(&mut self, _deadline: Instant) -> Result<bool, String> {
-        Ok(true)
-    }
-    fn apply(&mut self, mode: LocalMode) -> Result<(), String>;
-    fn rollback(&mut self) -> Result<(), String>;
-}
-
-#[cfg(target_os = "linux")]
-struct LinuxNetwork {
-    session: platform_net::NetworkSession,
-}
-#[cfg(target_os = "linux")]
-impl LinuxNetwork {
-    fn begin(interface: &str) -> Result<Self, String> {
-        Ok(Self {
-            session: platform_net::LinuxNetworkManager::new()
-                .begin(interface)
-                .map_err(|e| e.to_string())?,
-        })
-    }
-}
-#[cfg(target_os = "linux")]
-impl NetworkOps for LinuxNetwork {
-    fn apply(&mut self, mode: LocalMode) -> Result<(), String> {
-        let mode = match mode {
-            LocalMode::Share => platform_net::NetworkMode::Share,
-            LocalMode::Receive => platform_net::NetworkMode::Receive,
-        };
-        self.session.apply(mode).map_err(|e| e.to_string())
-    }
-    fn rollback(&mut self) -> Result<(), String> {
-        self.session.rollback().map_err(|e| e.to_string())
-    }
-}
+pub use platform_net::{LocalMode, NetworkOps, ROLLBACK_VERIFICATION_TIMED_OUT};
 pub type NetworkFactory = fn(&str, LocalMode) -> Result<Box<dyn NetworkOps>, String>;
 type SupplierAvailability = fn() -> Result<(), String>;
 
 fn new_network(interface: &str, _mode: LocalMode) -> Result<Box<dyn NetworkOps>, String> {
     #[cfg(target_os = "linux")]
-    return Ok(Box::new(LinuxNetwork::begin(interface)?));
+    return Ok(Box::new(platform_net::linux::LinuxNetwork::begin(interface)?));
     #[cfg(windows)]
-    return Ok(Box::new(crate::windows_sharing::WindowsNetwork::begin(interface)?));
+    return Ok(Box::new(platform_net::windows::WindowsNetwork::begin(interface)?));
     #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = interface;
@@ -473,8 +430,6 @@ impl RollbackRetryPolicy {
     }
 }
 
-pub const ROLLBACK_VERIFICATION_TIMED_OUT: &str =
-    "USB DHCP rollback is unverified; retry cancel or stop";
 const AUTHORIZATION_CANCELLED: &str = "已取消 USB 网络配置授权";
 const AUTHORIZATION_TIMED_OUT: &str = "Timed out waiting for macOS administrator authorization";
 

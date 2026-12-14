@@ -2,3 +2,10 @@
 name = "platform-net"
 version = "0.1.0"
 edition = "2021"
+
+[dependencies]
+usb-transport = { path = "../usb-transport" }
+
+[target.'cfg(windows)'.dependencies]
+base64 = "0.21"
+getrandom = "0.2"

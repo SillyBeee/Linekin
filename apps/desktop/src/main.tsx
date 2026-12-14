@@ -10,7 +10,7 @@ import SystemMark from "./SystemMark";
 import "./diagnostics-layout.css";
 import AboutPage from "./AboutPage";
 import { LanguageProvider, Localize, ThemeProvider, useTheme, translate, useLanguage, type Language } from "./i18n";
-import { linkLocalV6, selectUsbLink, type UsbLink } from "./usbLink";
+import { backendLabel, canReconnect, linkLocalV6, resolveUsbLink, type UsbLink } from "./usbLink";
 import { initialTheme, resolveTheme, themeStorageKey, type ThemePreference } from "./theme";
 
 const brandLogo = new URL("../src-tauri/icons/icon.png", import.meta.url).href;
@@ -86,7 +86,6 @@ function SharingControls({ peer, status, statusError, refreshStatus }: {
      {status.rollbackError && <p className="notice" role="alert">{translate("网络恢复失败：", language)}{status.rollbackError}{translate("。请重试恢复，暂不要拔线或退出应用。", language)}</p>}{status.lastError && !status.disconnected && <p role="alert">{translate("协同供网失败：", language)}{status.lastError}</p>}{statusError && <p role="alert">{statusError}</p>}{error && <p role="alert">{error}</p>}
    </section></Localize>;
 }
-function canReconnect(status: SharingStatus) { return !status.connected && status.mode === "direct" && !status.request && !status.restoring && !status.rollbackError && !status.disconnected && !status.reconnecting; }
 function PairingForm({ device, addresses, interfaceName, peer, setPeer }: { device?: DeviceStatus | null; addresses: string[]; interfaceName: string; peer?: Peer; setPeer: React.Dispatch<React.SetStateAction<Peer | undefined>> }) {
   const language = useLanguage();
   const [candidates, setCandidates] = useState<DiscoveredCandidate[]>([]); const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [scanError, setScanError] = useState(""); const [comparisonCode, setComparisonCode] = useState("");
@@ -179,9 +178,9 @@ function PairingForm({ device, addresses, interfaceName, peer, setPeer }: { devi
           setCandidates(peers); setScanError("");
           const trusted = peers.filter(candidate => candidate.trusted);
           const candidate = preferredPin.current ? trusted.find(item => item.pin === preferredPin.current) : trusted.length === 1 ? trusted[0] : undefined;
-          if (candidate && !sharingStatus.connected && !autoReconnectPaused.current && !inFlight.current && Date.now() >= reconnectAfter.current) {
+          if (candidate && !latestStatus.current.connected && !autoReconnectPaused.current && !inFlight.current && Date.now() >= reconnectAfter.current) {
             const status = await invoke<SharingStatus>("sharing_status");
-            if (active && !sharingStatus.connected && !autoReconnectPaused.current && !inFlight.current && Date.now() >= reconnectAfter.current && canReconnect(status)) void pair(candidate, true);
+            if (active && !latestStatus.current.connected && !autoReconnectPaused.current && !inFlight.current && Date.now() >= reconnectAfter.current && canReconnect(status, interfaceName, candidate.pin, peers.length)) void pair(candidate, true);
           }
         }
       } catch (reason) { if (active) setScanError(String(reason)); }
@@ -224,7 +223,7 @@ function PairingForm({ device, addresses, interfaceName, peer, setPeer }: { devi
   const shareReconnecting = !sharingStatus.disconnected && !shareConnected && (sharingStatus.reconnecting || connectionEvent?.stage === "retrying" || wasConnected.current || Boolean(connectionEvent?.stage === "sharing_starting" && connectionEvent.outcome === "retrying"));
   const shareConnecting = !shareConnected && !shareFailed && !shareReconnecting && (busy || Boolean(peer && (connectionEvent?.stage === "sharing_starting" || connectionEvent?.stage === "trust_saved")));
   const shareLabel = shareConnected ? "共享 TLS 已连接" : sharingStatus.disconnected ? "连接已中断" : shareFailed ? "共享 TLS 连接失败" : shareReconnecting ? "共享 TLS 重连中" : shareConnecting ? "正在建立共享 TLS" : "共享通道未连接";
-  const eventLabel = sharingStatus.disconnected ? "连接已中断" : connectionEvent ? stageLabels[connectionEvent.stage] ?? connectionEvent.message ?? "连接处理中" : busy ? (comparisonCode ? "等待核对并批准安全码" : "正在建立 TLS 配对") : peer ? "身份已配对" : "尚未开始 TLS 配对";
+  const eventLabel = shareConnected ? "身份已配对" : sharingStatus.disconnected ? "连接已中断" : connectionEvent ? stageLabels[connectionEvent.stage] ?? connectionEvent.message ?? "连接处理中" : busy ? (comparisonCode ? "等待核对并批准安全码" : "正在建立 TLS 配对") : peer ? "身份已配对" : "尚未开始 TLS 配对";
   const elapsed = phaseSince === undefined ? "" : `${Math.floor(Math.max(0, clock - phaseSince) / 60000).toString().padStart(2, "0")}:${(Math.floor(Math.max(0, clock - phaseSince) / 1000) % 60).toString().padStart(2, "0")}`;
   const retryAvailable = !shareConnected && (Boolean(sharingStatus.disconnected) || Boolean(sharingStatus.lastError) || Boolean(connectionEvent?.retryable && (connectionEvent.stage === "failed" || connectionEvent.outcome === "failed")));
   const discoveredText = sharingStatus.disconnected ? "连接已中断" : scanError ? "自动发现失败" : candidates.length ? "已发现 USB 对端" : localV6 ? "正在自动发现对端" : "等待 USB 链路";
@@ -239,7 +238,7 @@ function PairingForm({ device, addresses, interfaceName, peer, setPeer }: { devi
     <section className="connection-overview" aria-label="设备连接状态"><h3>连接状态</h3>
       <div className="connection-row"><b>USB 本机链路</b><span className={linkReady ? "connection-ok" : "connection-wait"}>{linkReady ? "USB 链路已就绪" : "等待 USB 链路和 IPv6 地址"}</span></div>
       <div className="connection-row"><b>自动发现</b><span className={candidates.length ? "connection-ok" : scanError ? "connection-failed" : "connection-wait"}>{discoveredText}</span></div>
-      <div className="connection-row"><b>TLS 配对与身份验证</b><span className={connectionEvent?.stage === "failed" ? "connection-failed" : busy || connectionEvent ? "connection-wait" : ""}>{translate(eventLabel, language)}{elapsed && (busy || connectionEvent) ? ` · ${translate("已耗时", language)} ${elapsed}` : ""}</span></div>
+      <div className="connection-row"><b>TLS 配对与身份验证</b><span className={shareConnected ? "connection-ok" : connectionEvent?.stage === "failed" ? "connection-failed" : busy || connectionEvent ? "connection-wait" : ""}>{translate(eventLabel, language)}{!shareConnected && elapsed && (busy || connectionEvent) ? ` · ${translate("已耗时", language)} ${elapsed}` : ""}</span></div>
       <div className="connection-row"><b>共享 TLS 通道</b><span className={shareConnected ? "connection-ok" : shareFailed ? "connection-failed" : "connection-wait"}>{translate(shareLabel, language)}</span></div>
       {activeMessage && <p className="connection-message" role="alert">{activeMessage}</p>}
       {retryAvailable && <button className="act" type="button" onClick={() => void retryConnection()}>重试连接</button>}
@@ -318,7 +317,29 @@ function AppContent({ language, setLanguage }: { language: Language; setLanguage
     finally { setCloseToTraySaving(false); }
   }
   const interfaceName = manualInterface || link?.interface || "";
-  useEffect(() => { let active = true; let timer: ReturnType<typeof setTimeout>; async function refresh() { try { if (manualInterface) { const status = await invoke<UsbLink | null>("usb_link", { interface: manualInterface }); if (active) setLink(status); } else { const names = await invoke<string[]>("usb_interfaces"); if (!active) return; setInterfaces(names); const links = await Promise.all(names.map((name) => invoke<UsbLink | null>("usb_link", { interface: name }))); if (active) setLink(current => selectUsbLink(links, current?.interface)); } if (active) { setLinkFailed(false); setInterfaceError(""); } } catch (reason) { if (active) { setLinkFailed(true); setInterfaceError(String(reason)); } } finally { if (active) timer = setTimeout(refresh, 2500); } } void refresh(); return () => { active = false; clearTimeout(timer); }; }, [manualInterface, refreshKey]);
+  useEffect(() => {
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      try {
+        const links = await invoke<UsbLink[]>("usb_links");
+        if (!active) return;
+        setInterfaces(links.map(link => link.interface));
+        const selected = await resolveUsbLink(links, manualInterface, link,
+          () => invoke<[string, number] | null>("trusted_apple_link"));
+        if (!active) return;
+        setLink(selected);
+        setLinkFailed(false);
+        setInterfaceError("");
+      } catch (reason) {
+        if (active) { setLinkFailed(true); setInterfaceError(String(reason)); }
+      } finally {
+        if (active) timer = setTimeout(refresh, 2500);
+      }
+    }
+    void refresh();
+    return () => { active = false; clearTimeout(timer); };
+  }, [manualInterface, refreshKey, link?.interface, link?.tapIndex]);
   useEffect(() => { let active = true; invoke<DeviceStatus>("device_status").then((status) => { if (active) setDevice(status); }, () => { if (active) setFailed(true); }); return () => { active = false; }; }, []);
   function chooseInterface(name: string) { setManualInterface(name); setInterfaceInput(name); setLink(undefined); setLinkFailed(false); setResetMessage(""); setPeer(undefined); void invoke("clear_cached_peer_profile").catch(() => {}); setRefreshKey((key) => key + 1); }
   async function restoreNetwork() { setResetting(true); setResetMessage(""); try { await invoke("linux_network_mode", { interface: interfaceName, mode: "restore" }); setResetMessage("已请求恢复 Linekin 管理前的 USB 网络配置。"); } catch (reason) { setResetMessage(`恢复原配置失败：${String(reason)}`); } finally { setResetting(false); } }
@@ -329,8 +350,15 @@ function AppContent({ language, setLanguage }: { language: Language; setLanguage
   const tapIndex = selectedTap?.tapIndex ?? null;
   const tapName = selectedTap?.interface ?? null;
   const tapReady = Boolean(selectedTap && linkLocalV6(selectedTap.addresses));
+  // The TLS profile is exchanged once. Let NetworkManager finish configuring
+  // this TAP generation before discovery starts, even on a cold launch.
+  const tapGeneration = tapReady ? `${tapName}/${tapIndex}` : null;
+  const [configuredTap, setConfiguredTap] = useState<string | null>(null);
+  const pairingAddresses = tapGeneration && configuredTap !== tapGeneration && !localIPv4(addresses)
+    ? [] : addresses;
   const selectionPending = link === undefined || linkFailed || Boolean(tapName && !tapReady);
   useEffect(() => {
+    if (!tapGeneration) setConfiguredTap(null);
     if (selectionPending) return;
     let current = true;
     baselineQueue.current = baselineQueue.current.then(async () => {
@@ -340,10 +368,13 @@ function AppContent({ language, setLanguage }: { language: Language; setLanguage
         if (current) setBaselineError("");
       } catch (error) {
         if (current) setBaselineError(`直连 IPv4 自动配置失败：${String(error)}`);
+      } finally {
+        // IPv6-only pairing still works if the baseline was declined or failed.
+        if (current) setConfiguredTap(tapGeneration);
       }
     });
     return () => { current = false; };
-  }, [tapName, tapIndex, selectionPending, refreshKey]);
+  }, [tapName, tapIndex, tapGeneration, selectionPending, refreshKey]);
   const home = page === "home";
   const inSettings = ["settings", "interfaces", "diagnostics", "about"].includes(page);
   const [diagnostics, setDiagnostics] = useState<SharingStatus>();
@@ -457,7 +488,7 @@ function AppContent({ language, setLanguage }: { language: Language; setLanguage
           <section className="diag-card"><h2>接口信息</h2>
         <dl className="diagnostic-list">
           <dt>USB 接口</dt><dd>{interfaceName || "未选择"}</dd>
-          <dt>链路后端</dt><dd>{!link || linkFailed ? "未确定" : link.userspaceTap ? "用户态 CDC-NCM（TAP）" : "原生 USB 网络接口"}</dd>
+          <dt>链路后端</dt><dd>{!link || linkFailed ? "未确定" : backendLabel(link)}</dd>
           {device?.os === "linux" && <><dt>NetworkManager</dt><dd>{link?.nmManaged === false ? "未托管：可直连配对；供网前请让管理员显式启用此接口。" : link?.nmManaged ? "已托管" : "未知"}</dd></>}
           <dt>链路状态</dt><dd>{linkFailed ? "读取失败" : link?.active === true ? "已激活" : link?.active === false ? "未激活" : "未确定"}</dd>
           <dt>本机 IPv4</dt><dd>{localIPv4(addresses) || "暂无地址"}</dd>
@@ -483,7 +514,7 @@ function AppContent({ language, setLanguage }: { language: Language; setLanguage
     <div className="nav-page" hidden={!home}>
       <header className="page-heading head"><div><p>Linekin / 主菜单</p><h1>连接</h1></div><button className="tool" aria-label="刷新连接状态" onClick={() => setRefreshKey(key => key + 1)}>{icon("refresh")}</button></header>
       {!manualInterface && link === null && interfaces.length > 1 && <p className="notice" role="status">检测到多个 USB 接口，无法确定对端所在链路。<button className="act" onClick={() => setPage("interfaces")}>选择连接接口</button></p>}
-      <section className="focus pairing-panel" aria-label="设备配对"><div className="head"><h2>设备与配对</h2><span className={`status ${peer ? "online" : "offline"}`}>{peer ? "可信设备" : "自动发现"}</span></div><PairingForm device={device} key={`${interfaceName}:${linkLocalV6(addresses) ?? "offline"}`} addresses={addresses} interfaceName={interfaceName} peer={peer} setPeer={setPeer} /></section>
+      <section className="focus pairing-panel" aria-label="设备配对"><div className="head"><h2>设备与配对</h2><span className={`status ${peer ? "online" : "offline"}`}>{peer ? "可信设备" : "自动发现"}</span></div><PairingForm device={device} key={`${interfaceName}:${linkLocalV6(pairingAddresses) ?? "offline"}`} addresses={pairingAddresses} interfaceName={interfaceName} peer={peer} setPeer={setPeer} /></section>
     </div><footer className="foot"><span>Linekin · USB 设备连接</span><span>{device ? <>{translate("版本", language)} {device.version}</> : ""}</span></footer></section></main></></Localize>;
 }
 const sprite = <svg aria-hidden="true" style={{ position: "absolute", width: 0, height: 0 }}><symbol id="computer" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M2 20h20M8 17l-1 3m9-3 1 3"/></symbol><symbol id="computer" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M2 20h20M8 17l-1 3m9-3 1 3"/></symbol><symbol id="collapse" viewBox="0 0 24 24"><path d="M9 4v16M15 8l-4 4 4 4"/></symbol><symbol id="mac" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M2 20h20M8 17l-1 3m9-3 1 3"/></symbol><symbol id="linux" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M9 8h6m-6 4h6m-6 4h3"/></symbol><symbol id="usb" viewBox="0 0 24 24"><path d="M12 21V4m0 0L8 8m4-4 4 4m-4 5h5l2 2m-7-2H8l-2 2"/><circle cx="6" cy="17" r="2"/><path d="M18 15v4"/></symbol><symbol id="settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19 13.5a7 7 0 0 0 0-3l2-1.5-2-3.5-2.3 1a7 7 0 0 0-2.6-1.5L13.7 3h-3.4l-.4 2a7 7 0 0 0-2.6 1.5L5 5.5 3 9l2 1.5a7 7 0 0 0 0 3L3 15l2 3.5 2.3-1a7 7 0 0 0 2.6 1.5l.4 2h3.4l.4-2a7 7 0 0 0 2.6-1.5l2.3 1 2-3.5z"/></symbol><symbol id="refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.5 9a7 7 0 0 1 11.8-2L20 12M4 12l2.7 5a7 7 0 0 0 11.8-2"/></symbol></svg>;

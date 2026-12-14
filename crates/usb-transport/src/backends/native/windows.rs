@@ -1,18 +1,17 @@
-use crate::InterfaceInfo;
 use serde::Deserialize;
 use std::{os::windows::process::CommandExt, process::Command};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Adapter {
+pub struct Adapter {
     pub name: String,
     pub index: u32,
     pub guid: String,
-    active: bool,
-    addresses: Vec<String>,
+    pub active: bool,
+    pub addresses: Vec<String>,
 }
 
-pub(crate) fn adapters() -> Result<Vec<Adapter>, String> {
+pub fn adapters() -> Result<Vec<Adapter>, String> {
     let script = r#"
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -48,16 +47,4 @@ ConvertTo-Json -InputObject $rows -Compress
     }
     serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("invalid Windows adapter inventory: {error}"))
-}
-
-impl From<Adapter> for InterfaceInfo {
-    fn from(adapter: Adapter) -> Self {
-        Self {
-            name: adapter.name,
-            active: adapter.active,
-            addresses: adapter.addresses,
-            userspace_tap: false,
-            nm_managed: None,
-        }
-    }
 }

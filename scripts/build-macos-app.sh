@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TAURI_DIR="$ROOT/apps/desktop/src-tauri"
-HELPER_SOURCE="$TAURI_DIR/src/mac_supplier_helper.rs"
+HELPER_SOURCE="$ROOT/crates/platform-net/src/macos/supplier_helper.rs"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 HELPER_BUILD_DIR="$TARGET_DIR/macos-helper"
 HELPER_BUILD="$HELPER_BUILD_DIR/linekin-supplier-helper"

@@ -43,6 +43,7 @@ pub fn parse_args(args: &[String]) -> Result<(Language, Vec<&str>), String> {
 pub fn topic(args: &[&str]) -> Option<&'static str> {
     match args {
         [] => Some("main"),
+        ["usb", "inspect"] => Some("usb"),
         ["links"] | ["interface", "list"] => Some("links"),
         ["info"] | ["device", "info"] => Some("info"),
         ["pin"] | ["identity", "pin"] => Some("pin"),
@@ -72,6 +73,7 @@ pub fn render(topic: &str, lang: Language) -> String {
 "Linekin CLI — USB 直连与网络共享
 
 开始使用
+  usb inspect --json  查看 USB 后端与端口
   links       查看可用接口
   info        查看本机信息
   version     查看版本
@@ -98,6 +100,7 @@ pub fn render(topic: &str, lang: Language) -> String {
 "Linekin CLI — USB direct connections and network sharing
 
 Getting started
+  usb inspect --json  Inspect USB transports and ports
   links       List available interfaces
   info        Show local device information
   version     Show version
@@ -123,6 +126,7 @@ Use --lang zh or --lang en to select the help language."
         }.into();
     }
     let text = match (topic, zh) {
+        ("usb", _) => "linekin usb inspect --json",
         ("links", true) => "linekin links [--json]\n列出 USB 接口、活动状态和地址。--json 输出 JSON。\n示例：linekin links",
         ("links", false) => "linekin links [--json]\nList USB interfaces, activity and addresses. --json emits JSON.\nExample: linekin links",
         ("info", true) => "linekin info [--json]\n显示本机名称、系统和架构。--json 输出详细 JSON。\n示例：linekin info --json",

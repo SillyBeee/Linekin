@@ -1,14 +1,16 @@
 //! Shared identity, trust, interface inspection and process ownership for GUI and CLI.
 
+mod device;
+mod direct_link;
+pub use direct_link::DirectLink;
 pub mod discovery;
+mod discovery_selection;
+pub use discovery_selection::trusted_apple_link;
 pub mod hardware;
 pub mod pairing;
 pub mod sharing_session;
 pub mod trust;
-#[cfg(windows)]
-mod windows_net;
-#[cfg(windows)]
-mod windows_sharing;
+pub use device::{interface_list, usb_inspect, InterfaceInfo};
 
 use link_core::pairing::{CertificatePin, PairingIdentity};
 use std::{
@@ -65,108 +67,6 @@ pub fn trusted_peer_pin(directory: &Path, value: &str) -> Result<CertificatePin,
     Ok(pin)
 }
 
-/// Enumerate available USB network interfaces without creating a Tauri runtime.
-pub fn interface_list() -> Result<Vec<InterfaceInfo>, String> {
-    #[cfg(target_os = "linux")]
-    {
-        return platform_net::LinuxNetworkManager::new()
-            .interfaces()
-            .map(|items| {
-                items
-                    .into_iter()
-                    .map(|i| InterfaceInfo {
-                        name: i.name,
-                        active: match i.operstate.as_str() {
-                            "up" => true,
-                            "down" | "lowerlayerdown" => false,
-                            _ => !i.addresses.is_empty(),
-                        },
-                        addresses: i.addresses,
-                        userspace_tap: i.userspace_tap,
-                        nm_managed: i.nm_managed,
-                    })
-                    .collect()
-            })
-            .map_err(|e| e.to_string());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let output = std::process::Command::new("/usr/sbin/networksetup")
-            .arg("-listallhardwareports")
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Err("无法读取 macOS 硬件端口".into());
-        }
-        let mut items = Vec::new();
-        let mut label: Option<String> = None;
-        let mut device: Option<String> = None;
-        let flush =
-            |label: &Option<String>, device: &Option<String>, items: &mut Vec<InterfaceInfo>| {
-                if let (Some(label), Some(name)) = (label, device) {
-                    if label == &format!("Ethernet Adapter ({name})") {
-                        let output = std::process::Command::new("/sbin/ifconfig")
-                            .arg(name)
-                            .output()
-                            .ok();
-                        let body = output
-                            .as_ref()
-                            .filter(|o| o.status.success())
-                            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                            .unwrap_or_default();
-                        let active = body.lines().any(|l| l.trim() == "status: active");
-                        let addresses = body
-                            .lines()
-                            .filter_map(|l| {
-                                let x = l.trim();
-                                x.strip_prefix("inet ")
-                                    .or_else(|| x.strip_prefix("inet6 "))
-                                    .map(|v| v.split_whitespace().next().unwrap_or("").to_owned())
-                            })
-                            .filter(|a| !a.is_empty())
-                            .collect();
-                        items.push(InterfaceInfo {
-                            name: name.clone(),
-                            active,
-                            addresses,
-                            userspace_tap: false,
-                            nm_managed: None,
-                        });
-                    }
-                }
-            };
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if line.is_empty() {
-                flush(&label, &device, &mut items);
-                label = None;
-                device = None;
-            } else if let Some(v) = line.strip_prefix("Hardware Port: ") {
-                label = Some(v.to_owned())
-            } else if let Some(v) = line.strip_prefix("Device: ") {
-                device = Some(v.to_owned())
-            }
-        }
-        flush(&label, &device, &mut items);
-        return Ok(items);
-    }
-    #[cfg(target_os = "windows")]
-    {
-        Ok(windows_net::adapters()?
-            .into_iter()
-            .map(Into::into)
-            .collect())
-    }
-}
-#[derive(Clone, Debug, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InterfaceInfo {
-    pub name: String,
-    pub active: bool,
-    pub addresses: Vec<String>,
-    pub userspace_tap: bool,
-    pub nm_managed: Option<bool>,
-}
-
 /// Exclusive cross-process lock preventing GUI and CLI from controlling one identity/session.
 pub struct OwnerLock {
     _file: std::fs::File,
@@ -211,10 +111,10 @@ pub fn interface_index(interface: &str) -> Result<u32, String> {
     }
     #[cfg(windows)]
     {
-        windows_net::adapters()?
-            .into_iter()
-            .find(|adapter| adapter.name == interface && adapter.index != 0)
-            .map(|adapter| adapter.index)
+        usb_transport::Manager::default()
+            .resolve(interface)
+            .map_err(|e| e.to_string())?
+            .map(|link| link.ifindex)
             .ok_or_else(|| format!("cannot read interface index for {interface}"))
     }
 }
@@ -284,3 +184,5 @@ pub fn interface_address(
         std::thread::sleep(remaining.min(Duration::from_millis(500)));
     }
 }
+
+pub use usb_transport;

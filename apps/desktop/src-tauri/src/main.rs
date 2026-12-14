@@ -240,6 +240,7 @@ use hardware::local_hostname;
 
 #[derive(serde::Serialize)]
 struct UsbLink {
+    backend: Option<linekin_core::usb_transport::Backend>,
     #[serde(rename = "userspaceTap")]
     userspace_tap: bool,
     #[serde(rename = "tapIndex")]
@@ -251,176 +252,46 @@ struct UsbLink {
     addresses: Vec<String>,
 }
 
-#[cfg(target_os = "macos")]
-fn parse_usb_link(interface: &str, output: &str) -> UsbLink {
-    let mut link = UsbLink {
-        userspace_tap: false,
-        tap_index: None,
-        nm_managed: None,
-        interface: interface.to_owned(),
-        active: None,
-        addresses: Vec::new(),
-    };
-    for line in output.lines() {
-        let mut fields = line.split_whitespace();
-        match (fields.next(), fields.next()) {
-            (Some("status:"), Some("active")) => link.active = Some(true),
-            (Some("status:"), Some("inactive")) => link.active = Some(false),
-            (Some("inet" | "inet6"), Some(address)) => link.addresses.push(address.to_owned()),
-            _ => {}
-        }
-    }
-    link
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod tests {
-    use super::parse_usb_link;
-
-    #[test]
-    fn reads_usb_addresses_and_distinguishes_inactive_link() {
-        let link = parse_usb_link("en3", "\tinet6 fe80::1%en3 prefixlen 64\n\tinet 169.254.1.2 netmask 0xffff0000\n\tstatus: active\n");
-        assert_eq!(link.active, Some(true));
-        assert_eq!(link.addresses, ["fe80::1%en3", "169.254.1.2"]);
-        let inactive = parse_usb_link("en3", "\tstatus: inactive\n");
-        assert_eq!(inactive.active, Some(false));
-        assert!(inactive.addresses.is_empty());
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn validate_mac_usb_interface(interface: &str) -> Result<(), String> {
-    let valid_name = interface.strip_prefix("en").is_some_and(|suffix| {
-        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
-    });
-    if !valid_name {
-        return Err("无效的 macOS 网络接口".into());
-    }
-    if mac_usb_interfaces()?.iter().any(|name| name == interface) {
-        Ok(())
-    } else {
-        Err("请选择 macOS 的 USB 虚拟以太网接口".into())
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn mac_usb_interfaces() -> Result<Vec<String>, String> {
-    let ports = Command::new("/usr/sbin/networksetup")
-        .arg("-listallhardwareports")
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !ports.status.success() {
-        return Err("无法读取 macOS 硬件端口".into());
-    }
-    let text = String::from_utf8_lossy(&ports.stdout);
-    Ok(text.lines().zip(text.lines().skip(1)).filter_map(|(label, device)| {
-        let name = device.strip_prefix("Device: ")?;
-        let suffix = name.strip_prefix("en")?;
-        (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
-            && label == format!("Hardware Port: Ethernet Adapter ({name})")).then(|| name.to_owned())
-    }).collect())
-}
-
 #[tauri::command]
 async fn usb_interfaces() -> Result<Vec<String>, String> {
-    #[cfg(target_os = "macos")]
-    { tauri::async_runtime::spawn_blocking(mac_usb_interfaces).await.map_err(|e| e.to_string())? }
-    #[cfg(target_os = "linux")]
-    { linux_usb_interfaces().await }
-    #[cfg(windows)]
-    {
-        tauri::async_runtime::spawn_blocking(|| {
-            Ok(linekin_core::interface_list()?.into_iter().map(|link| link.name).collect())
-        }).await.map_err(|error| error.to_string())?
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    { Ok(Vec::new()) }
+    tauri::async_runtime::spawn_blocking(|| {
+        Ok(linekin_core::interface_list()?.into_iter().map(|link| link.name).collect())
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 async fn linux_usb_interfaces() -> Result<Vec<String>, String> {
+    #[cfg(target_os="linux")]
+    return usb_interfaces().await;
+    #[cfg(not(target_os="linux"))]
+    Err("Linux only".into())
+}
+
+#[tauri::command]
+async fn trusted_apple_link(app: tauri::AppHandle) -> Result<Option<(String, u32)>, String> {
+    let directory = pairing_directory(&app)?;
+    tauri::async_runtime::spawn_blocking(move || linekin_core::trusted_apple_link(&directory))
+        .await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn usb_links() -> Result<Vec<UsbLink>, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        platform_net::LinuxNetworkManager::new()
-            .interfaces()
-            .map(|interfaces| {
-                interfaces
-                    .into_iter()
-                    .map(|interface| interface.name)
-                    .collect()
-            })
-            .map_err(|error| error.to_string())
-    })
-    .await
-    .map_err(|error| error.to_string())?
+        Ok(linekin_core::interface_list()?.into_iter().map(|link| UsbLink {
+            interface: link.name,
+            active: link.link_state,
+            addresses: link.addresses,
+            userspace_tap: link.userspace_tap,
+            tap_index: link.tap_index,
+            nm_managed: link.nm_managed,
+            backend: link.backend,
+        }).collect())
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 async fn usb_link(interface: String) -> Result<Option<UsbLink>, String> {
-    #[cfg(target_os = "macos")]
-    {
-        tauri::async_runtime::spawn_blocking(move || {
-            let interface = interface.as_str();
-            validate_mac_usb_interface(interface)?;
-            let output = Command::new("/sbin/ifconfig")
-                .arg(interface)
-                .output()
-                .map_err(|error| error.to_string())?;
-            if !output.status.success() {
-                return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
-            }
-            Ok(Some(parse_usb_link(
-                interface,
-                &String::from_utf8_lossy(&output.stdout),
-            )))
-        })
-        .await
-        .map_err(|error| error.to_string())?
-    }
-    #[cfg(target_os = "linux")]
-    {
-        tauri::async_runtime::spawn_blocking(move || {
-            let interfaces = platform_net::LinuxNetworkManager::new()
-                .interfaces()
-                .map_err(|error| error.to_string())?;
-            Ok(interfaces
-                .into_iter()
-                .find(|candidate| candidate.name == interface)
-                .map(|candidate| UsbLink {
-                    userspace_tap: candidate.userspace_tap,
-                    tap_index: candidate.tap_index,
-                    nm_managed: candidate.nm_managed,
-                    interface: candidate.name,
-                    active: match candidate.operstate.as_str() {
-                        "up" => Some(true),
-                        "down" | "lowerlayerdown" => Some(false),
-                        _ if !candidate.addresses.is_empty() => Some(true),
-                        _ => None,
-                    },
-                    addresses: candidate.addresses,
-                }))
-        })
-        .await
-        .map_err(|error| error.to_string())?
-    }
-    #[cfg(windows)]
-    {
-        tauri::async_runtime::spawn_blocking(move || {
-            Ok(linekin_core::interface_list()?.into_iter().find(|link| link.name == interface)
-                .map(|link| UsbLink {
-                    interface: link.name,
-                    active: Some(link.active),
-                    addresses: link.addresses,
-                    userspace_tap: false,
-                    tap_index: None,
-                    nm_managed: None,
-                }))
-        }).await.map_err(|error| error.to_string())?
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    {
-        let _ = interface;
-        Ok(None)
-    }
+    Ok(usb_links().await?.into_iter().find(|link| link.interface == interface))
 }
 
 #[tauri::command]
@@ -432,32 +303,7 @@ async fn reset_usb_dhcp(app: tauri::AppHandle, interface: String) -> Result<(), 
             let state = app.state::<NetworkControl>();
             let owners = state.owners()?;
             if owners.sharing.as_ref().is_some_and(|s| s.interface == interface) { return Err("USB 接口正由协同共享管理".into()); }
-            validate_mac_usb_interface(&interface)?;
-            let status = Command::new("/sbin/ifconfig")
-                .arg("-a")
-                .output()
-                .map_err(|error| error.to_string())?;
-            if !status.status.success() {
-                return Err("无法确认 USB 接口是否正在供网".into());
-            }
-            if String::from_utf8_lossy(&status.stdout).lines().any(|line| {
-                let mut fields = line.split_whitespace();
-                fields.next() == Some("member:") && fields.next() == Some(interface.as_str())
-            }) {
-                return Err("USB 接口正在桥接，请先关闭互联网共享".into());
-            }
-            let result = Command::new("/usr/bin/osascript")
-                .args([
-                    "-e",
-                    &format!(r#"do shell script "/usr/sbin/ipconfig set {interface} NONE && /usr/sbin/ipconfig set {interface} DHCP" with administrator privileges"#),
-                ])
-                .output()
-                .map_err(|error| error.to_string())?;
-            if result.status.success() {
-                Ok(())
-            } else {
-                Err(String::from_utf8_lossy(&result.stderr).trim().to_owned())
-            }
+            platform_net::macos::reset_usb_dhcp(&interface)
         })
         .await
         .map_err(|error| error.to_string())?
@@ -473,7 +319,7 @@ async fn reset_usb_dhcp(app: tauri::AppHandle, interface: String) -> Result<(), 
 struct NetworkControl(std::sync::Mutex<NetworkOwners>, std::sync::atomic::AtomicU8);
 #[derive(Default)]
 struct NetworkOwners {
-    baseline: platform_net::TapBaseline,
+    baseline: linekin_core::DirectLink,
     manual: Option<platform_net::NetworkSession>,
     sharing: Option<ManagedSharing>,
 }
@@ -494,7 +340,7 @@ impl NetworkControl {
     }
 }
 #[cfg(target_os = "macos")]
-mod mac_supplier;
+use platform_net::macos::supplier as mac_supplier;
 mod sharing_session;
 mod connection_trace;
 
@@ -752,10 +598,9 @@ async fn linux_tap_baseline(
                 return Err("请先停止共享，再切换直连接口".into());
             }
         }
-        let nm = platform_net::LinuxNetworkManager::new();
         match (interface, index) {
-            (Some(name), Some(i)) => owners.baseline.select(&nm, &name, i),
-            (None, None) => owners.baseline.clear(&nm),
+            (Some(name), Some(i)) => owners.baseline.select(&name, Some(i)),
+            (None, None) => owners.baseline.clear(),
             _ => return Err("无效 TAP 接口代号".into()),
         }
         .map_err(|error| error.to_string())
@@ -1161,7 +1006,9 @@ async fn pair_peer_inner(
                 && old.local == sharing_local
                 && old.remote == endpoint
                 && old.pin == pin
-                && old.handle.status().is_ok()
+                // A peer goodbye leaves the worker alive for rollback and stop.
+                // Only a live connection or an ongoing attempt can be reused.
+                && old.handle.status().is_ok_and(|status| !status.disconnected)
         }) {
             if let Some(session) = owners.manual.as_mut() {
                 if session.interface() == interface {
@@ -1300,6 +1147,8 @@ fn main() {
             device_status,
             system_details,
             usb_link,
+            usb_links,
+            trusted_apple_link,
             reset_usb_dhcp,
             linux_network_mode,
             linux_tap_baseline,
@@ -1354,10 +1203,7 @@ fn main() {
                             session.rollback().map_err(|e| e.to_string())?;
                             owners.manual = None;
                         }
-                        owners
-                            .baseline
-                            .clear(&platform_net::LinuxNetworkManager::new())
-                            .map_err(|e| e.to_string())?;
+                        owners.baseline.clear()?;
                         Ok(())
                     })();
                     match restored {

@@ -10,9 +10,9 @@ Deb 包安装 `linekin-desktop` 的 256×256 图标到 `hicolor`，与启动器�
 
 ```sh
 sudo apt install build-essential pkg-config libusb-1.0-0-dev
-make -C tools/linux-ncm
+make -C backends/apple-ncm/linux
 getent passwd linekin-ncm || sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin linekin-ncm
-sudo install -D -o root -g root -m 0755 tools/linux-ncm/linekin-ncm /usr/libexec/linekin-ncm
+sudo install -D -o root -g root -m 0755 backends/apple-ncm/linux/linekin-ncm /usr/libexec/linekin-ncm
 sudo install -m 0644 packaging/linux-ncm/70-linekin-ncm.rules /etc/udev/rules.d/
 sudo install -m 0644 packaging/linux-ncm/linekin-ncm.service /etc/systemd/system/
 sudo udevadm control --reload-rules

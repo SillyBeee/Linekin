@@ -83,7 +83,7 @@ struct Session {
     plist_path: String,
 }
 
-#[path = "mac_receiver_guard.rs"]
+#[path = "receiver_guard.rs"]
 mod receiver_guard;
 
 fn receiver_service(usb: &str) -> Result<Option<String>, String> {

@@ -420,6 +420,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 details.architecture
             );
         }
+        ["usb", "inspect", "--json"] => return print_json(&linekin_core::usb_inspect()?),
         ["links", rest @ ..] | ["interface", "list", rest @ ..] => {
             let opts = options(rest, &["--json"])?;
             let links = linekin_core::interface_list()?;

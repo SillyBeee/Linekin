@@ -1,6 +1,6 @@
 //! The elevated worker owns one ICS/DHCP transaction. Closing its loopback
 //! socket (including on application exit) tells it to restore the adapter.
-use crate::sharing_session::{LocalMode, NetworkOps};
+use crate::{LocalMode, NetworkOps};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -8,7 +8,7 @@ use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-pub(crate) struct WindowsNetwork {
+pub struct WindowsNetwork {
     guid: String,
     token: String,
     listener: Option<TcpListener>,
@@ -19,14 +19,14 @@ pub(crate) struct WindowsNetwork {
 }
 
 impl WindowsNetwork {
-    pub(crate) fn begin(name: &str) -> Result<Self, String> {
+    pub fn begin(name: &str) -> Result<Self, String> {
         let mut nonce = [0; 24];
         getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
-        let guid = crate::windows_net::adapters()?
-            .into_iter()
-            .find(|a| a.name == name)
-            .ok_or("USB adapter disappeared")?
-            .guid;
+        let guid = usb_transport::Manager::default()
+            .resolve(name)
+            .map_err(|e| e.to_string())?
+            .and_then(|link| link.native?.adapter_id)
+            .ok_or("USB adapter disappeared")?;
         if guid.len() != 36 || !guid.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()) {
             return Err("Invalid USB adapter GUID".into());
         }
@@ -82,7 +82,7 @@ impl NetworkOps for WindowsNetwork {
             "$expectedGuid='{}'\n$role='{role}'\n$token='{}'\n$port={port}\n{}",
             self.guid,
             self.token,
-            include_str!("windows_sharing.ps1")
+            include_str!("sharing.ps1")
         );
         self.worker = Some(spawn_elevated(&script)?);
         self.listener = Some(listener);
@@ -157,7 +157,7 @@ impl NetworkOps for WindowsNetwork {
             let script = format!(
                 "$recoverToken='{}'\n{}",
                 self.token,
-                include_str!("windows_sharing.ps1")
+                include_str!("sharing.ps1")
             );
             self.worker = Some(spawn_elevated(&script)?);
             self.retry_restore = false;
@@ -168,7 +168,7 @@ impl NetworkOps for WindowsNetwork {
                 Some(0) => return Ok(()),
                 Some(_) => {
                     self.retry_restore = true;
-                    return Err(crate::sharing_session::ROLLBACK_VERIFICATION_TIMED_OUT.into());
+                    return Err(crate::ROLLBACK_VERIFICATION_TIMED_OUT.into());
                 }
                 None if Instant::now() >= until => {
                     return Err("Windows is restoring the network".into())

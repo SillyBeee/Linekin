@@ -1,6 +1,6 @@
 # Portable tests. Load function definitions only, never run the elevated worker.
 $ErrorActionPreference = 'Stop'
-$worker = Join-Path $PSScriptRoot '../src/windows_sharing.ps1'
+$worker = Join-Path $PSScriptRoot '../../platform-net/src/windows/sharing.ps1'
 $errors = $null
 $tree = [Management.Automation.Language.Parser]::ParseFile($worker,[ref]$null,[ref]$errors)
 if ($errors) { throw "$worker $errors" }

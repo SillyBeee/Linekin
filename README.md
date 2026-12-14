@@ -46,6 +46,8 @@ Linekin 可以让 Steam Deck 通过 Windows 笔记本上网，也可以把 Ubunt
 
 ## 从源码运行
 
+[后端架构与源码索引](backends/README.md)列出了各 USB 实现、平台网络管理和验证入口。
+
 桌面端需要 Rust stable、Node.js 24、pnpm 10.34.3 和 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)。在仓库根目录运行：
 
 ```sh
@@ -60,6 +62,7 @@ CLI 可独立构建，不依赖 Node.js 或桌面应用。以下命令会编译 
 ```sh
 cargo build --release --locked -p linekin-cli
 ./target/release/linekin links
+./target/release/linekin usb inspect --json
 ```
 
 在两端分别运行 `start`，用各自的网卡名替换下面的 `usb0`。如果桌面端正在使用同一身份，先退出桌面端。

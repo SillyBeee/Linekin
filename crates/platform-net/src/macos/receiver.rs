@@ -16,13 +16,13 @@ pub struct MacReceiver {
     staged: bool,
     lease_deadline: Option<Instant>,
     next_probe: Instant,
-    renewal: Option<crate::mac_supplier::SupplierBroker>,
+    renewal: Option<super::supplier::SupplierBroker>,
     renewed: bool,
 }
 
 impl MacReceiver {
     pub fn begin(interface: &str) -> Result<Self, String> {
-        crate::validate_mac_usb_interface(interface)?;
+        super::validate_mac_usb_interface(interface)?;
         let original_service = dynamic_configuration(interface)?;
         let snapshot = Self::lease_snapshot(interface)?;
         let (original_lease, original_xid) =
@@ -59,7 +59,7 @@ impl MacReceiver {
             Instant::now(),
             request_deadline,
             Self::sharing_lease_now,
-            crate::mac_supplier::SupplierBroker::renew,
+            super::supplier::SupplierBroker::renew,
         )
     }
 
@@ -68,7 +68,7 @@ impl MacReceiver {
         now: Instant,
         request_deadline: Instant,
         probe: impl FnOnce(&Self) -> Result<Option<DhcpLease>, String>,
-        renew: impl FnOnce(&str) -> Result<crate::mac_supplier::SupplierBroker, String>,
+        renew: impl FnOnce(&str) -> Result<super::supplier::SupplierBroker, String>,
     ) -> Result<bool, String> {
         if now >= request_deadline {
             return Err("receiver request expired".into());
@@ -502,12 +502,12 @@ fn output(program: &str, args: &[&str]) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|e| e.to_string())
 }
 
-#[path = "mac_receiver_guard.rs"]
+#[path = "receiver_guard.rs"]
 mod receiver_guard;
 use receiver_guard::{service_for_interface, verify_dynamic_usb};
 
 fn network_service(interface: &str) -> Result<Option<String>, String> {
-    crate::validate_mac_usb_interface(interface)?;
+    super::validate_mac_usb_interface(interface)?;
     let output = Command::new("/usr/sbin/networksetup")
         .arg("-listnetworkserviceorder")
         .output()

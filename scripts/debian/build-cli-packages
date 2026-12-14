@@ -18,7 +18,7 @@ trap 'rm -rf "$tmp"' EXIT
 cli="$tmp/cli"
 backend="$tmp/backend"
 mkdir -p "$cli/DEBIAN" "$backend/DEBIAN"
-cp -R "$root/tools/linux-ncm" "$tmp/src"
+cp -R "$root/backends/apple-ncm/linux" "$tmp/src"
 make -B -C "$tmp/src" all test
 install -Dm755 "$tmp/src/linekin-ncm" "$backend/usr/libexec/linekin-ncm"
 install -Dm644 "$root/packaging/linux-ncm/linekin-ncm.service" "$backend/lib/systemd/system/linekin-ncm.service"

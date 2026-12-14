@@ -5,7 +5,7 @@
 在基准提交的工作树根目录应用补丁后，更新源码清单并运行可移植验证：
 
 ```sh
-git apply /path/to/linekin/tools/windows-ncm/apple-1905.patch
+git apply /path/to/linekin/backends/apple-ncm/windows/apple-1905.patch
 python3 tools/update_source_current.py
 python3 tools/run_portable_tests.py
 ```
