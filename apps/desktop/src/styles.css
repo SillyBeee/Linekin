@@ -29,7 +29,8 @@ body {
   width: 100%;
   height: 100vh;
   display: grid;
-  grid-template-columns: clamp(200px, 21vw, 244px) minmax(0,1fr);
+  --sidebar-width: clamp(200px, 21vw, 244px);
+  grid-template-columns: var(--sidebar-width) minmax(0,1fr);
   overflow: hidden;
   background: #fff;
 }
@@ -474,23 +475,6 @@ button:focus-visible {
   grid-template-columns: var(--window-controls-width) minmax(0,1fr);
 }
 
-@media (min-width: 561px) {
-  .desk.collapsed .sidebar {
-    align-items: center;
-    padding: calc(24px + var(--chrome-height)) 7px 17px;
-  }
-  .collapsed .sidebar .brandline { flex-direction: column; gap: 8px; margin: 0 0 20px; }
-  .collapsed .sidebar :is(.brand-copy, .sectionname, .device-meta, .prefs > span, .context > span:last-child) { display: none; }
-  .collapsed .sidebar :is(.brand.nav-button, .sidebar-toggle, .peer, .prefs) {
-    flex: none; width: 52px; height: 52px; padding: 0; justify-content: center; align-items: center;
-  }
-  .collapsed .sidebar .brand-logo { width: 36px; height: 36px; }
-  .collapsed .sidebar .peer :is(.devicon, .platform-mark) { width: 28px; height: 28px; }
-  .collapsed .sidebar :is(.sidebar-toggle, .prefs) .ic { width: 22px; height: 22px; }
-  .collapsed .sidebar .device-list { display: grid; justify-items: center; }
-  .collapsed .sidebar > .context { justify-content: center; }
-}
-
 .workspace {
   min-width: 0;
   padding: calc(24px + var(--chrome-height)) clamp(22px, 5vw, 75px) 18px;
@@ -613,7 +597,7 @@ button:disabled {
 .workspace .focus > .path { gap: 8px; }
 .path small { display: block; }
 @media (max-width: 760px) {
-  .desk { grid-template-columns: 160px minmax(0,1fr); }
+  .desk { --sidebar-width: 160px; }
   .workspace { padding: calc(19px + var(--chrome-height)) 20px 19px; }
   .direction { gap: 6px; }
 }
@@ -653,8 +637,7 @@ button:disabled {
 .nav-page[hidden] { display: none; }
 .page-heading { border-bottom: 1px solid var(--line); padding: 4px 0 24px; }
 .page-heading p { font-size: 12px; margin: 0 0 12px; color: var(--sub); }
-.desk { transition: grid-template-columns 180ms ease-out; }
-.toggle-arrow { transform-origin: 15px 12px; transition: transform 180ms ease; }
+.toggle-arrow { transform-origin: 15px 12px; }
 .collapsed .toggle-arrow { transform: rotate(180deg); }
 @keyframes page-appear { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
 @media(max-width:560px) {
@@ -663,13 +646,79 @@ button:disabled {
   .sidebar .device-meta { display: none; }
   .sidebar .prefs { width: auto; }
 }
-@media(prefers-reduced-motion: reduce) { .desk, .toggle-arrow { transition: none; } .nav-page { animation: none; } }
+@media(prefers-reduced-motion: reduce) { .nav-page { animation: none; } }
 
 .brand-copy { display: grid; gap: 3px; }
 .brand-copy strong { font: inherit; line-height: 1.05; }
 .brand-copy small { font-size: 12px; line-height: 1.2; font-weight: 500; letter-spacing: .02em; color: var(--sub); }
 .brand[aria-current="page"] .brand-copy small { color: #285ca9; }
-@media (min-width: 561px) { .collapsed .brand.nav-button[aria-current="page"] { background: var(--deepseek-50); } }
+@media (min-width: 561px) {
+  .desk {
+    --sidebar-motion: 280ms cubic-bezier(.25,.1,.15,1);
+    --label-motion: opacity 145ms ease-out 115ms, transform 165ms ease-out 100ms;
+  }
+  .desk.collapsed {
+    --label-motion: opacity 80ms ease-in, transform 100ms ease-in;
+  }
+  /* Keep the icon column fixed while the sidebar clips the fading labels. */
+  .sidebar { position: relative; overflow-x: hidden; white-space: nowrap; }
+  .sidebar .brandline { margin: 0; flex: none; height: 52px; }
+  .sidebar :is(.brand, .peer, .prefs) { min-width: 0; overflow: hidden; gap: 10px; }
+  .sidebar .brand.nav-button { padding-left: 15px; }
+  .sidebar .brand-logo { flex: none; width: 32px; height: 32px; }
+  .sidebar .device-list { grid-template-columns: minmax(0,1fr); }
+  .sidebar .peer { padding-left: 16px; }
+  .sidebar .peer .devicon { flex: none; width: 30px; }
+  .sidebar .platform-mark { width: 24px; height: 24px; }
+  /* Wrap long device details at the expanded width so rows never reflow mid-transition. */
+  .sidebar .device-meta {
+    width: calc(var(--sidebar-width) - 25px - 26px - 30px - 10px);
+    white-space: normal;
+  }
+  .sidebar .prefs { flex: none; height: 44px; padding-left: 22px; }
+  .sidebar > .context { margin-left: 28px; }
+  .sidebar .status { flex: none; }
+  .sidebar :is(.brand-copy, .sectionname, .device-meta, .prefs > span, .context > span:last-child) {
+    flex: none;
+    opacity: var(--label-opacity, 1);
+    transform: translateX(var(--label-offset, 0px));
+  }
+  .collapsed .sidebar { --label-opacity: 0; --label-offset: -6px; }
+  .collapsed .brand.nav-button[aria-current="page"] { background: var(--deepseek-50); }
+
+  .sidebar-toggle {
+    position: absolute;
+    --toggle-size: 36px;
+    z-index: 1;
+    width: var(--toggle-size);
+    height: var(--toggle-size);
+    border-radius: 9px;
+    right: 12px;
+    top: calc(var(--chrome-height) + 50px - var(--toggle-size) / 2);
+    padding: 0;
+    --toggle-motion: top 180ms ease-in 90ms;
+  }
+  .sidebar-toggle .ic { width: 22px; height: 22px; }
+  .collapsed .sidebar-toggle {
+    right: calc((var(--window-controls-width) - 1px - var(--toggle-size)) / 2);
+    top: calc(var(--chrome-height) + 110px - var(--toggle-size) / 2);
+    --toggle-motion: top 170ms ease-out;
+  }
+}
+@media (min-width: 561px) and (max-width: 760px) {
+  .sidebar .brand { font-size: 17px; gap: 4px; }
+  .sidebar .peer { gap: 4px; padding-right: 0; }
+  .sidebar .device-meta { width: calc(var(--sidebar-width) - 25px - 16px - 30px - 4px); }
+  .sidebar-toggle { right: 2px; }
+}
+@media (min-width: 561px) and (prefers-reduced-motion: no-preference) {
+  .desk { transition: grid-template-columns var(--sidebar-motion); }
+  .sidebar-toggle { transition: var(--toggle-motion), right var(--sidebar-motion); }
+  .toggle-arrow { transition: transform var(--sidebar-motion); }
+  .sidebar :is(.brand-copy, .sectionname, .device-meta, .prefs > span, .context > span:last-child) {
+    transition: var(--label-motion);
+  }
+}
 @media (max-width: 560px) { .sidebar .brand .brand-copy { display: grid; } }
 .sidebar .prefs[aria-current="page"] { background: #e9effb; color: #2456a0; }
 .settings-menu { display: grid; gap: 8px; }
