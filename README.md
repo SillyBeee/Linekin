@@ -4,68 +4,70 @@
 
 <h1 align="center">Linekin</h1>
 
-<p align="center">用 USB 数据线直连两台电脑，共享其中一台的网络。</p>
+<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 
-Linekin 可以让 Steam Deck 通过 Windows 笔记本上网，也可以把 Ubuntu 的网络共享给 Mac。两台电脑配对后，随时可以换一端供网，不用重新插线。
+<p align="center">Connect two computers over USB and share either computer’s internet connection.</p>
 
-只需要局域网连接时，选择「仅直连」即可保留两边原来的上网方式。
+Use a Windows laptop to get a Linux computer online, or share a Linux computer’s internet connection with a Mac. Once the computers are paired, you can switch which one provides internet access without unplugging the cable.
 
-![Linekin 桌面端：Mac 与 Ubuntu 已通过 USB 直连，可选择由哪一端供网](docs/screenshots/linekin-desktop.png)
+If you only need a local network, keep the direct USB connection and leave internet sharing off. Both computers will keep using their existing internet connections.
 
-## 哪些电脑可以直连？
+![Linekin desktop showing a direct USB connection between a Mac and Linux, with options to share either computer’s network](docs/screenshots/linekin-desktop.png)
 
-和手机通过 USB 共享网络一样，两台电脑中至少有一台要支持 USB 设备模式，能充当一张 USB 网卡。光看 USB-C 接口的外形无法判断是否支持。
+## Which computers can connect?
 
-| 设备组合 | 直连与配对 | 共享上网 | 连接条件 |
+At least one computer must support USB device mode so it can act as a USB network adapter, much like a phone with USB tethering enabled. A USB-C connector alone doesn’t tell you whether a computer supports this mode.
+
+| Computers | Direct connection and pairing | Internet sharing | Requirements |
 | --- | --- | --- | --- |
-| Mac ↔ Ubuntu | ✅ 已验证 | ✅ 双向已验证 | C-to-C 数据线，Mac 提供 USB 网卡 |
-| Windows 11 ↔ Steam Deck | ✅ 已验证 | ✅ 双向已验证 | A-to-C 数据线，Steam Deck 开启 DRD 并配置 NCM |
-| Mac ↔ Windows 11 | ✅ 已验证 | 待验证 | 目前需要测试签名的 Apple NCM 驱动 |
-| Linux ↔ Linux | 待验证 | 待验证 | 一端需支持 USB 设备模式并配置 NCM |
-| Mac ↔ Mac | 待验证 | 待验证 | 尚未确认普通 USB 线能否建立连接 |
-| Windows ↔ Windows | 暂不支持 | 暂不支持 | Linekin 还不能让 Windows 充当 USB 网卡 |
+| Mac ↔ Linux | ✅ Verified | ✅ Verified both ways | USB-C to USB-C data cable. The Mac acts as the USB network adapter. |
+| Windows ↔ Linux | ✅ Verified | ✅ Verified both ways | USB-A to USB-C data cable. The Linux device must support USB device mode and have NCM configured. |
+| Mac ↔ Windows | ✅ Verified | Untested | Currently requires a test-signed Apple NCM driver on Windows. |
+| Linux ↔ Linux | Untested | Untested | One computer must support USB device mode and have NCM configured. |
+| Mac ↔ Mac | Untested | Untested | Connectivity over a standard USB cable remains unconfirmed. |
+| Windows ↔ Windows | Unsupported | Unsupported | Linekin can’t yet make a Windows computer act as a USB network adapter. |
 
-以上结果仅适用于普通 USB 数据线，不涵盖 Thunderbolt 或 USB4 主机间组网。
+These results cover standard USB data cables only. Thunderbolt and USB4 host-to-host networking are outside the scope of these tests.
 
 <details>
-<summary>驱动要求和已知限制</summary>
+<summary>Driver requirements and known limitations</summary>
 
-- **Mac 与 Ubuntu** 已实测双向供网。Ubuntu 换用新版用户态 NCM 驱动后，已验证直连，双向供网还需复测。Mac 接收网络时，曾因系统授权超时未能在断线后自动恢复。
-- **Windows 11 与 Steam Deck** 使用命令行完成测试。Windows 使用内置的 `UsbNcm`。Steam Deck 需在 BIOS 中开启 DRD，手动加载 `g_ncm` 并让 NetworkManager 管理 USB 网卡。供网还需要 `dnsmasq`。如果 Steam Deck 同时连着 Wi-Fi，流量可能仍优先走 Wi-Fi。
-- **Mac 与 Windows 11** 只验证了命令行配对、直连和免码重连。测试机启用了 Windows 测试签名模式，目前还没有正式签名的驱动安装包。
+- **Mac and Linux** passed internet sharing tests in both directions. Since the Linux test machine switched to the new userspace NCM driver, only the direct connection has been verified. Sharing still needs to be retested in both directions. In one test where the Mac received internet access, a system authorization timeout prevented automatic network recovery after disconnection.
+- **Windows and Linux** were tested using the CLI. Windows used the built-in `UsbNcm` driver. On the Linux test device, we enabled dual-role mode (DRD) in the BIOS, loaded `g_ncm` manually, and let NetworkManager manage the USB interface. Sharing from Linux also required `dnsmasq`. If Wi-Fi is connected, Linux may still route traffic over Wi-Fi first.
+- **Mac and Windows** have only been tested for CLI pairing, direct connections, and reconnecting without a code. The Windows test machine had test-signing mode enabled. An officially signed driver package is not yet available.
 
 </details>
 
-## 开始使用
+## Get started
 
-接好数据线，在两台电脑上打开 Linekin。选择对方的设备名，核对两边显示的六位安全码，确认一致后在两端批准配对。
+1. Connect the computers with a USB data cable and open Linekin on both.
+2. Select the other computer by name. Compare the six-digit security codes and approve pairing on both computers only if the codes match. You can reconnect to a trusted computer without checking the code again.
+3. To share internet access, open **Peer network sharing** and choose **Share this computer's network** or **Receive the peer's network**. Approve the request on the other computer.
 
-要共享互联网，在「协同供网」里选择「由本机供网」或「由对端供网」，然后在另一台电脑上确认。下次连接已信任的设备时，无需再次核对安全码。
+If the other computer doesn’t appear, open **Settings → Connection diagnostics** on both computers. Check that each has a USB network interface with a link-local IPv6 address.
 
-如果找不到对方，先打开「设置 → 连接诊断」，检查两端是否都出现了 USB 网卡和 IPv6 链路本地地址。
+## Preview downloads
 
-## 测试版下载
+Check [GitHub Releases](https://github.com/SillyBeee/Linekin/releases) for available downloads. Preview builds target Apple silicon Macs, Windows x64, and Linux (amd64 and arm64). The Linux desktop and CLI are packaged separately as Debian packages built on Ubuntu 22.04. Releases include SHA-256 checksums.
 
-[GitHub Releases](https://github.com/SillyBeee/Linekin/releases) 将提供发布后的安装包，目前尚无正式发布。计划中的测试版制品包括 macOS Apple Silicon 应用、Windows x64 安装程序、Ubuntu 22.04 的 amd64 / arm64 桌面 deb 与 CLI deb，以及 SHA-256 校验文件。
+The macOS and Windows preview builds are not signed for distribution. Connecting Windows to a Mac over USB requires a separate Apple NCM driver. To use userspace NCM with the Linux CLI, install matching versions of the CLI and NCM Debian packages. Check the release notes for tested hardware and internet sharing support.
 
-macOS 和 Windows 测试版制品目前未做发行签名。Windows 与 Mac 的 USB 连接仍需要另行处理 Apple NCM 驱动。Linux CLI 使用用户态 NCM 时，需要同时安装同版本的 CLI 与 NCM deb。制品覆盖的实际硬件和供网能力以版本说明为准。
+Developers can run **Release artifacts** manually in GitHub Actions to build candidates. Pushing a tag that matches the app version (for example, `v0.1.0` for version `0.1.0`) builds all platforms. Once the checks pass, the workflow creates a draft prerelease with checksums. Review the packages and hardware test results before publishing the draft.
 
-开发者可以在 GitHub Actions 手动运行 **Release artifacts** 构建候选制品。推送与应用版本一致的标签（例如版本为 0.1.0 时使用 v0.1.0）会构建所有平台，验证通过后创建 GitHub 预发布草稿，并附上校验文件。检查制品及真机验收结果后，再发布草稿。
+## Run from source
 
-## 从源码运行
+The [backend architecture and source index](backends/README.md) covers USB implementations, platform-specific network management, and tests.
 
-[后端架构与源码索引](backends/README.md)列出了各 USB 实现、平台网络管理和验证入口。
-
-桌面端需要 Rust stable、Node.js 24、pnpm 10.34.3 和 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)。在仓库根目录运行：
+The desktop app requires stable Rust, Node.js 24, pnpm 10.34.3, and the [Tauri 2 system dependencies](https://v2.tauri.app/start/prerequisites/). Run these commands from the repository root:
 
 ```sh
 pnpm install --frozen-lockfile
 pnpm --filter @linekin/desktop tauri dev
 ```
 
-### 命令行
+### Command line
 
-CLI 可独立构建，不依赖 Node.js 或桌面应用。以下命令会编译 CLI 并列出可用的 USB 网卡。
+You can build the CLI independently without Node.js or the desktop app. Build it, list available USB network interfaces, and inspect the USB configuration:
 
 ```sh
 cargo build --release --locked -p linekin-cli
@@ -73,12 +75,12 @@ cargo build --release --locked -p linekin-cli
 ./target/release/linekin usb inspect --json
 ```
 
-在两端分别运行 `start`，用各自的网卡名替换下面的 `usb0`。如果桌面端正在使用同一身份，先退出桌面端。
+Run `start` on both computers, replacing `usb0` with the local interface name on each one. If the desktop app is using the same identity, quit it first.
 
 ```sh
 ./target/release/linekin start -i usb0
 ```
 
-连接后输入 `request supplier` 让本机供网，或输入 `request receiver` 使用对方的网络。输入 `help` 查看审批和取消命令，输入 `stop` 结束会话。
+Once connected, enter `request supplier` to share this computer’s internet connection or `request receiver` to use the other computer’s connection. Enter `help` for approval and cancellation commands or `stop` to end the session.
 
-Windows 和 Linux 可以在 CLI 里控制共享。macOS 共享网络需要桌面端的系统授权组件。Linux 无人值守运行可查看 `linekin serve --help`。
+On Windows and Linux, you can control internet sharing from the CLI. On macOS, sharing requires the desktop app’s privileged helper. For unattended operation on Linux, see `linekin serve --help`.
