@@ -53,16 +53,15 @@ if [[ ! "$HELPER_SHA256" =~ ^[0-9a-f]{64}$ ]]; then echo "error: failed to hash 
 export LINEKIN_SUPPLIER_HELPER_SHA256="$HELPER_SHA256"
 printf 'Embedded supplier helper SHA-256: %s\n' "$HELPER_SHA256"
 
-TAURI_ARGS=(--bundles app)
+TAURI_ARGS=(build --bundles app)
 if [[ -n "${LINEKIN_TAURI_CONFIG:-}" ]]; then
   TAURI_ARGS+=(--config "$LINEKIN_TAURI_CONFIG")
 fi
-TAURI_CLI="$ROOT/target/tauri-cli/bin/cargo-tauri"
-if [[ ! -x "$TAURI_CLI" ]]; then
-  echo "error: Rust Tauri CLI is unavailable: $TAURI_CLI" >&2
-  exit 2
+if [[ -x "$ROOT/target/tauri-cli/bin/cargo-tauri" ]]; then
+  (cd "$TAURI_DIR" && "$ROOT/target/tauri-cli/bin/cargo-tauri" "${TAURI_ARGS[@]}" --config '{"build":{"beforeBuildCommand":""}}')
+else
+  (cd "$ROOT/apps/desktop" && pnpm exec tauri "${TAURI_ARGS[@]}" --config '{"build":{"beforeBuildCommand":""}}')
 fi
-(cd "$TAURI_DIR" && "$TAURI_CLI" build --bundles app --config '{"build":{"beforeBuildCommand":""}}')
 APP_BUNDLE="$TARGET_DIR/release/bundle/macos/Linekin.app"
 if [[ ! -d "$APP_BUNDLE/Contents" ]]; then
   echo "error: expected Tauri app bundle was not produced: $APP_BUNDLE" >&2

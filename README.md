@@ -44,6 +44,14 @@ Linekin 可以让 Steam Deck 通过 Windows 笔记本上网，也可以把 Ubunt
 
 如果找不到对方，先打开「设置 → 连接诊断」，检查两端是否都出现了 USB 网卡和 IPv6 链路本地地址。
 
+## 测试版下载
+
+[GitHub Releases](https://github.com/SillyBeee/Linekin/releases) 将提供发布后的安装包，目前尚无正式发布。计划中的测试版制品包括 macOS Apple Silicon 应用、Windows x64 安装程序、Ubuntu 22.04 的 amd64 / arm64 桌面 deb 与 CLI deb，以及 SHA-256 校验文件。
+
+macOS 和 Windows 测试版制品目前未做发行签名。Windows 与 Mac 的 USB 连接仍需要另行处理 Apple NCM 驱动。Linux CLI 使用用户态 NCM 时，需要同时安装同版本的 CLI 与 NCM deb。制品覆盖的实际硬件和供网能力以版本说明为准。
+
+开发者可以在 GitHub Actions 手动运行 **Release artifacts** 构建候选制品。推送与应用版本一致的标签（例如版本为 0.1.0 时使用 v0.1.0）会构建所有平台，验证通过后创建 GitHub 预发布草稿，并附上校验文件。检查制品及真机验收结果后，再发布草稿。
+
 ## 从源码运行
 
 [后端架构与源码索引](backends/README.md)列出了各 USB 实现、平台网络管理和验证入口。

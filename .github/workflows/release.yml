@@ -1,0 +1,126 @@
+name: Release artifacts
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-amd64
+          - os: ubuntu-22.04-arm
+            platform: linux-arm64
+          - os: macos-latest
+            platform: macos-arm64
+          - os: windows-latest
+            platform: windows-amd64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libusb-1.0-0-dev build-essential pkg-config
+      - run: pnpm install --frozen-lockfile
+      - name: Verify version matches tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          node <<'JS'
+          const fs = require("node:fs");
+          const version = JSON.parse(fs.readFileSync("apps/desktop/src-tauri/tauri.conf.json", "utf8")).version;
+          for (const path of ["apps/cli/Cargo.toml", "apps/desktop/src-tauri/Cargo.toml"]) {
+            const match = fs.readFileSync(path, "utf8").match(/^version\s*=\s*"([^"]+)"/m);
+            if (!match || match[1] !== version) throw new Error(`Version mismatch in ${path}`);
+          }
+          if (process.env.RELEASE_TAG !== `v${version}`) throw new Error(`Tag must be v${version}`);
+          JS
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Test frontend
+        run: node --test apps/desktop/tests/usbLink.test.mjs
+      - name: Build CLI
+        run: cargo build --release --locked -p linekin-cli
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C backends/apple-ncm/linux test
+          make -C backends/usb-bulk/linux test
+          pnpm --filter @linekin/desktop tauri build --bundles deb -- --locked
+          mkdir -p release
+          scripts/debian/check-package target/release/bundle/deb/*.deb
+          cp target/release/bundle/deb/*.deb release/
+          scripts/debian/build-cli-packages target/release/linekin release
+          sudo apt-get install -y ./release/linekin-cli_*.deb ./release/linekin-ncm_*.deb
+          /usr/bin/linekin version
+          systemctl is-active linekin-ncm.service
+          sudo apt-get purge -y linekin-cli linekin-ncm
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --filter @linekin/desktop build
+          scripts/build-macos-app.sh
+          codesign --verify --deep --strict target/release/bundle/macos/Linekin.app
+          mkdir -p release/cli
+          cp target/release/linekin release/cli/
+          ditto -c -k --sequesterRsrc --keepParent target/release/bundle/macos/Linekin.app release/Linekin-macos-arm64-unsigned.zip
+          tar -C release/cli -czf release/linekin-cli-macos-arm64.tar.gz linekin
+          rm -rf release/cli
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pnpm --filter @linekin/desktop tauri build --bundles nsis -- --locked
+          New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item target/release/bundle/nsis/*-setup.exe release/
+          Compress-Archive -Path target/release/linekin.exe -DestinationPath release/linekin-cli-windows-amd64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: release/*
+          if-no-files-found: error
+
+  draft-release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Create checksums
+        run: |
+          cd release
+          sha256sum * > SHA256SUMS
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$RELEASE_TAG" release/* --draft --prerelease --verify-tag --title "$RELEASE_TAG" --notes "Testing release. macOS and Windows artifacts are unsigned. Windows USB driver installation requires separate setup. See the README for tested functionality and installation details."
