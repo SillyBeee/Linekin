@@ -1,3 +1,6 @@
 [workspace]
 resolver = "2"
 members = ["crates/usb-transport", "apps/desktop/src-tauri", "apps/cli", "crates/linekin-core", "crates/link-core", "crates/platform-net"]
+
+[workspace.package]
+version = "0.1.0"

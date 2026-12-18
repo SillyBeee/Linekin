@@ -52,6 +52,8 @@ Check [GitHub Releases](https://github.com/SillyBeee/Linekin/releases) for avail
 
 The macOS and Windows preview builds are not signed for distribution. Connecting Windows to a Mac over USB requires a separate Apple NCM driver. To use userspace NCM with the Linux CLI, install matching versions of the CLI and NCM Debian packages. Check the release notes for tested hardware and internet sharing support.
 
+To bump the release version, edit `[workspace.package].version` in the root [Cargo.toml](Cargo.toml), then run `cargo check --workspace` and commit the updated `Cargo.lock` with the manifest.
+
 Developers can run **Release artifacts** manually in GitHub Actions to build candidates. Pushing a tag that matches the app version (for example, `v0.1.0` for version `0.1.0`) builds all platforms. Once the checks pass, the workflow creates a draft prerelease with checksums. Review the packages and hardware test results before publishing the draft.
 
 ## Run from source

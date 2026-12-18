@@ -52,6 +52,8 @@ Linekin 可以让 Linux 电脑通过 Windows 笔记本上网，也可以把 Linu
 
 macOS 和 Windows 测试版制品目前未做发行签名。Windows 与 Mac 的 USB 连接仍需要另行处理 Apple NCM 驱动。Linux CLI 使用用户态 NCM 时，需要同时安装同版本的 CLI 与 NCM deb。制品覆盖的实际硬件和供网能力以版本说明为准。
 
+升级版本时，只需修改根目录 [Cargo.toml](Cargo.toml) 中 `[workspace.package]` 下的 `version`，运行 `cargo check --workspace` 后将自动更新的 `Cargo.lock` 一并提交。
+
 开发者可以在 GitHub Actions 手动运行 **Release artifacts** 构建候选制品。推送与应用版本一致的标签（例如版本为 0.1.0 时使用 v0.1.0）会构建所有平台，验证通过后创建 GitHub 预发布草稿，并附上校验文件。检查制品及真机验收结果后，再发布草稿。
 
 ## 从源码运行
